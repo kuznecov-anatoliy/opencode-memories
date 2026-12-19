@@ -1,9 +1,13 @@
 {
   "name": "opencode-memories",
-  "version": "1.1.0",
-  "description": "3-tier hybrid memory plugin for OpenCode with endless sessions (soft compaction) — compressed memory, atomic SQLite archive, session isolation for multi-tasking",
+  "version": "2.0.0",
+  "description": "Session memory plugin for OpenCode — session bindings, append-only SQLite archive with FTS5 search, and guarded read-only SQL with result attribution",
   "type": "module",
   "main": "src/memories.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  },
   "license": "MIT",
   "author": "kuznecov-anatoliy",
   "repository": {
@@ -36,11 +40,20 @@
   },
   "files": [
     "src/",
+    "types/",
     "LICENSE",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "FAQ.md"
   ],
   "devDependencies": {
-    "@types/node": "^26.1.1"
+    "@types/node": "^26.1.1",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "cross-spawn": "8.0.0",
+    "toml": "5.0.1",
+    "zod": "4.6.7",
+    "effect": "4.2.1"
   }
 }

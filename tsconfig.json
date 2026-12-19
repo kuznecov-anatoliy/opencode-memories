@@ -9,5 +9,5 @@
     "isolatedModules": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "types/**/*.d.ts", "scripts/**/*.ts"]
 }

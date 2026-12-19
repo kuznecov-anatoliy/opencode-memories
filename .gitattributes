@@ -1,0 +1,5 @@
+# Load-bearing, NOT a no-op. core.autocrlf = true on this machine.
+# Without this file a Windows checkout rewrites src/memories.ts and types/*.d.ts
+# to CRLF, so `npm pack` would publish a tarball whose bytes differ from the
+# LF-normalized sources that CI typechecked. Keep the rule byte-identical:
+* text=auto eol=lf

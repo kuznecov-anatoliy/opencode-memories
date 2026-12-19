@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "noEmitOnError": true,
+    "outDir": "dist",
+    "sourceMap": true
+  },
+  // `scripts/` is DELIBERATELY excluded from the build. Do not "helpfully" add it.
+  // It is covered by `tsconfig.json` (npm run typecheck) and must never be emitted:
+  //   1. It would publish the test harness as `dist/scripts/*` (see "files" in
+  //      package.json — only `src/` and `types/` ship; `dist/` is a build output).
+  //   2. `noEmitOnError: true` above would make `npm run build` fail on a type
+  //      error in a test file, coupling the shipped artifact to test-only typing.
+  //      A broken test must never block a release build.
+  "include": ["src/**/*.ts", "types/**/*.d.ts"]
+}

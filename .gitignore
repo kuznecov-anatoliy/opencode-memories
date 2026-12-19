@@ -5,13 +5,20 @@ node_modules/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 
 # Session memory files (user data)
 MEMORIES/
+MEMORY_*.md
+MEMORY_MEMORY_*.md
 
 # Build artifacts
 dist/
 *.tsbuildinfo
+*.tgz
+# Temporary build directories
+.frag/
+.scratch/
 
 # Environment
 .env
