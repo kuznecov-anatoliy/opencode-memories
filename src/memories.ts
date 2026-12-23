@@ -276,7 +276,9 @@ const MEMORY_RULES: string[] = [
   "",
   "**Level 2** — depending on the answer:",
   "",
-  "- **📎 Attach** → get the session list via `@memories sql SELECT name, msg_count, updated_at FROM sessions ORDER BY updated_at DESC`, then a second question with the sessions as options. If there are no sessions — say so.",
+  // Session list: msg_count is computed by a subquery over messages (the fresh schema has no msg_count column,
+  // and the code never updates it). GROUP BY session_name is mandatory for the @memories sql H2 gate, LIMIT for H3.
+  "- **📎 Attach** → get the session list via `@memories sql SELECT name AS session_name, (SELECT COUNT(*) FROM messages m WHERE m.session_name = sessions.name) AS msg_count, updated_at FROM sessions GROUP BY session_name, updated_at ORDER BY updated_at DESC LIMIT 200`, then a second question with the sessions as options. If there are no sessions — say so.",
   "- **🆕 Create** → second question with a free-text input (type your own answer) for the session name:",
   "  ```javascript",
   "  question({",
@@ -900,11 +902,16 @@ type Row = Record<string, any>;
 // ========== 3. MemDB (sql.js, persist .tmp+rename, BEGIN IMMEDIATE) ==========
 
 const V8_DDL = `
+-- msg_count: legacy compatibility only. The column exists in the old schema of the live DB and for external
+-- consumers; runtime v9.6 does NOT maintain it (it neither reads nor writes it). The built-in
+-- MEMORY_RULES template counts messages with a live subquery over messages, so the displayed
+-- numbers do not depend on this column.
 CREATE TABLE IF NOT EXISTS sessions(
   name TEXT PRIMARY KEY,
   created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-  brief TEXT DEFAULT '');
+  brief TEXT DEFAULT '',
+  msg_count INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS bindings(
   session_id TEXT PRIMARY KEY,
   session_name TEXT NOT NULL UNIQUE,

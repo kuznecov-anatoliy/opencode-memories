@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.0.2] — 2026-12-23
+
+Patch release: the session-list guidance and the `sessions` schema are aligned with how the runtime actually stores message counts.
+
+### Fixed
+- **MEMORY_RULES session list:** the `@memories sql` query suggested for listing sessions no longer assumes a `msg_count` column on `sessions`. It counts messages with a subquery over `messages`; `GROUP BY session_name, updated_at` and `LIMIT 200` keep it inside the SQL guard's H2/H3 gates.
+- **`sessions` DDL:** `msg_count INTEGER NOT NULL DEFAULT 0` is declared for legacy/external compatibility (old live databases and external consumers already carry it). The runtime does not read or write this column; the counts shown by the rules come from the subquery above.
+
 ## [2.0.1] — 2026-12-23
 
 Patch release: the v9.6 runtime, translated to English. No new commands, hooks, tables or

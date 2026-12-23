@@ -1,6 +1,6 @@
 {
   "name": "opencode-memories",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Session memory plugin for OpenCode — session bindings, append-only SQLite archive with FTS5 search, and guarded read-only SQL with result attribution",
   "type": "module",
   "main": "src/memories.ts",
