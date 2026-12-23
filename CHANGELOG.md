@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.0.1] — 2026-12-23
+
+Patch release: the v9.6 runtime, translated to English. No new commands, hooks, tables or
+config keys — this release hardens the existing persistence, session-identity and SQL-guard
+mechanisms. The database is still `MEMORIES/session-memory/opencode-memories.db`.
+
+### Fixed
+- **Database persistence:** a read failure (`EACCES`/`EBUSY`/`EMFILE`/`EIO`) is no longer treated as a missing database file, so an empty writable database can no longer be created and saved over the real one. The main image is read and validated before the database is closed and before promotion to writer; transient read errors are retried; an image left over from a failed write is flushed before a new transaction starts.
+- **Staged dumps:** only a complete, fsynced dump is published; an incomplete stage is kept as is instead of being renamed into the final dump name. Images left in `.pending`/`.recover.*` slots are tracked with their SHA-256 and released only when they are provably ours.
+- **Session identity:** `ensureSessionRow` no longer silently succeeds when the legacy schema already holds the id under another name; `rename` respects tombstones; Windows case collisions of session names are rejected with a clear message; the durable `own|<sid>` provenance label is no longer overwritten by `attach`/`switch`, and failures to write or move it are surfaced in the reply; `--confirm` accepts names containing spaces; a binding/memory-name mismatch after promotion refuses the write.
+- **SQL guard:** only named parameters `:current` / `:name` are accepted (positional `?`, `@name` and `$name` are rejected before execution); GROUP BY parsing, outer-SELECT `*`/`session_name` analysis and self-referencing CTE detection are tightened; allocation-heavy builtins (`zeroblob`/`randomblob`/`printf` with a large argument) and multi-source `ORDER BY` without a safe LIMIT are rejected.
+
 ## [2.0.0] — 2026-12-19
 
 2.0.0 is a new runtime. The plugin source is the v9.5 codebase, translated to English and

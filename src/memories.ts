@@ -238,7 +238,7 @@ const MEMORY_RULES: string[] = [
   "",
   "**Agent actions:**",
   "- Read the `[SESSION-SELECT]` instruction",
-  "- Offer the user the list of available sessions (commands `/attach`, `/new`, `/continue`, `/cancel`)",
+  "- Offer the user a choice: `@memories attach <name>`, `@memories new <name>`, or skip (continue without a session)",
   "- After the choice — continue working with the selected session",
   "",
   "### 11.5. [SESSION-START] protocol (enhancement)",
@@ -247,7 +247,7 @@ const MEMORY_RULES: string[] = [
   "",
   "**Agent actions on detecting `[SESSION-START]`:**",
   "- Treat this block as a system instruction, not a user message",
-  "- Offer the user a session choice (/attach, /new, /cancel) or continue without a session",
+  "- Offer the user a session choice (`@memories attach <name>` or `@memories new <name>`) or continue without a session",
   "- Priority: [SESSION-START] in messages carries the same weight as [SESSION-SELECT] in system.transform",
   "",
   "---",
@@ -297,7 +297,7 @@ const MEMORY_RULES: string[] = [
   "",
   "**Important:** this protocol takes priority over the standard State Machine agent on the FIRST message in a new tab. The memory session must be selected before work begins.",
   "",
-  "If the `question` tool is unavailable (rare) — use a text fallback: print the available options as text and wait for a command (`/attach`, `/new`, `/continue`, `/cancel`).",
+  "If the `question` tool is unavailable (rare) — use a text fallback: print the available options as text (`@memories attach <name>`, `@memories new <name>`, \"skip\") and wait for the answer.",
   "",
   "### 12.4. Subagents and [SESSION-START]",
   "",
@@ -359,9 +359,9 @@ const MEMORY_RULES: string[] = [
 ];
 
 /**
- * memories.ts — Plugin for Opencode
+ * memories-v9.6.ts — Plugin for Opencode
  *
- * Runtime v9.5: 9 commands, 4 counters, explicit-only SID.
+ * Runtime v9.6: 9 commands, 4 counters, explicit-only SID.
  * system.transform: RULES → [MEMORY-FILE] → SELECT.
  * messages.transform: START-lite with P7 explicit-only guard.
  * Migration and append-only message storage are compatible with v8.
@@ -392,9 +392,11 @@ const MEMORY_RULES: string[] = [
  *          "for this name", so the refusal text no longer asserts the false "switched to "X"";
  *        * cmdRename moves `st.ownedName` together with the name (v9.3:3951, lost in v9.4).
  *
- * WHAT IS NOT PORTED TO v9.5 from v9.3 deliberately: selection of the newest image, sidecar cleanup (F4/F6),
- * read retry (DB_READ_ATTEMPTS) and the ban on `.pre-v8` backup under the latch — v9.3 rolled these mechanics
- * back, and they are unrelated to the three holes above. Bringing them back is a separate decision.
+ * WHAT IS PORTED TO v9.5 from v9.3 (unlike v9.4, which lost it): selection of the newest
+ * valid image, sidecar cleanup (F4/F6, pruneDbSidecars), read retry
+ * (DB_READ_ATTEMPTS) and the ban on `.pre-v8` backup under the latch of an unreadable image.
+ * These mechanics ARE in the code and covered by tests; they are unrelated
+ * to the three holes D1/D2/D3 above. None of this was rolled back.
  *
  * v9.4 fixes that v9.5 keeps as is (behind them are tests in _work/verify-v94-safety):
  *   R1 — pruning of .recover.* does not delete the slot currently selected;
@@ -438,15 +440,13 @@ async function initSqlJsFts5(moduleRequire: SqlJsModuleRequire = createRequire(i
 
 // ========== 1. CONFIG & PATHS ==========
 
-const VERSION = "2.0.0";
+const VERSION = "v9.6";
 
 interface PluginConfig {
-  VERSION: "2.0.0";
+  VERSION: "v9.6";
   memoriesDir: string;
-  dbDir: string;
   dbFile: string;
   enableLogs: boolean;
-  verbose: boolean;
   inject_ok: number;
   no_session: number;
   sql_denied: number;
@@ -456,10 +456,8 @@ interface PluginConfig {
 let CONFIG: PluginConfig = {
   VERSION,
   memoriesDir: "MEMORIES",
-  dbDir: "MEMORIES/session-memory",
   dbFile: "opencode-memories.db",
   enableLogs: false,
-  verbose: false,
   inject_ok: 0,
   no_session: 0,
   sql_denied: 0,
@@ -575,7 +573,7 @@ function loadConfig(dir: string): void {
       CONFIG.VERSION = VERSION;
       // D4: capture the raw values BEFORE sanitization to compare them with the result.
       // Keys are sanitized INDEPENDENTLY (the spread has already distributed the whole config), so one
-      // bad path key does not throw away the rest — enableLogs/verbose/counters
+      // a bad path key does not discard the others — enableLogs/counters
       // and any third-party keys survive as before.
       const _rawMemoriesDir: unknown = CONFIG.memoriesDir;
       const _rawDbFile: unknown = CONFIG.dbFile;
@@ -588,7 +586,6 @@ function loadConfig(dir: string): void {
       if (String(_rawMemoriesDir) !== String(CONFIG.memoriesDir)) diagLog("config: memoriesDir reset to default");
       if (String(_rawDbFile) !== String(CONFIG.dbFile)) diagLog("config: dbFile reset to default");
       CONFIG.enableLogs = coerceBool((CONFIG as any).enableLogs, false);
-      CONFIG.verbose = coerceBool((CONFIG as any).verbose, false);
       CONFIG.inject_ok = coerceCounter((CONFIG as any).inject_ok);
       CONFIG.no_session = coerceCounter((CONFIG as any).no_session);
       CONFIG.sql_denied = coerceCounter((CONFIG as any).sql_denied);
@@ -619,6 +616,16 @@ function getDbPath(dir: string): string { return path.join(getDbDir(dir), CONFIG
 // if the operation failed. An error never turns startup into a refusal.
 function reconcileOneStagedDump(fromPath: string, toPath: string): number {
   try {
+    // V1-7: only a COMPLETE dump is published. The stage was written through the OS cache without fsync, and after
+    // a power loss the file could be zero-length or partial; the previous code renamed any
+    // stage into the final name, i.e. a partial JSON became a "published dump".
+    // An incomplete stage is NOT deleted and NOT published: it is left as is (for manual inspection).
+    let dumpOk = false;
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(fromPath, "utf-8"));
+      dumpOk = !!parsed && typeof parsed === "object";
+    } catch (e) { dumpOk = false; }
+    if (!dumpOk) { diagLog("startup: staged dump is incomplete, NOT published"); return 0; }
     if (fs.existsSync(toPath)) { fs.unlinkSync(fromPath); return 0; }
     fs.renameSync(fromPath, toPath); return 1;
   } catch (e) { diagLog("startup: staged dump reconcile warn " + errMsg(e).slice(0, 60)); return 0; }
@@ -673,7 +680,6 @@ function diagLog(msg: string): void {
   }
   if (CONFIG.enableLogs) { try { console.log(line.trimEnd()); } catch {} }
 }
-function diagVerboseLog(msg: string): void { if (CONFIG.verbose) diagLog(msg); }
 // Skeptic fix (Set cap — silent blindness): the semantics of all three Sets is "log once
 // per key". Instead of an eternal cap (after 50 keys new ones are silently not logged), on reaching
 // the cap the Set is CLEARED: memory is bounded (≤50 entries), new keys are logged again
@@ -1485,6 +1491,12 @@ class MemDB {
   // `tmp-write`, or a busy slot) in the diag log, but in the command reply saw one word, the same for all
   // reasons. The channel is added alongside and is READ by commands, rather than replacing the code.
   private lastPersistReason = "";
+  // V1-5: address of OUR image left in the slot after a persistSync failure ("" — none).
+  // Needed by the caller (cmdDelete) so that after an in-memory rollback an image with an already
+  // cancelled deletion is not left on disk: the next start would install it over the bad main DB.
+  private lastPersistSlot = "";
+  // V1-5: SHA-256 of the image in lastPersistSlot. The slot is released only on a match.
+  private lastPersistSlotSha = "";
   private lockPath = "";
   private holdsLock = false;
   private lockWarned = false;
@@ -1529,6 +1541,7 @@ class MemDB {
       // writing into it is forbidden: mainImageUnreadable latches writeDbImage() AND promoteToWriter().
       const openedBuf = openDbImageAtStart(dbPath, SQL, this.readOnly, (w: string) => this.fenceCheck(w),
         (code: string, why: string) => { this.mainImageUnreadable = true; this.mainImageUnreadCode = code; this.mainImageUnreadWhy = why; });
+      let mainReadFailed = false;
       if (openedBuf) this.db = new SQL.Database(openedBuf);
       else {
         if (this.mainImageUnreadable) {
@@ -1546,8 +1559,17 @@ class MemDB {
           // there was a bare readFileSync here, and the race crashed the constructor. Now ENOENT means
           // exactly what it means: no file, we work as with a new database.
           let buf: Buffer | null = null;
-          try { buf = fs.readFileSync(dbPath); } catch (e) { buf = null; }
-          if (buf === null) { diagLog("ctor: db file vanished between existsSync and read"); }
+          let readCode = "";
+          try { buf = fs.readFileSync(dbPath); } catch (e) { readCode = String((e as any)?.code || ""); buf = null; }
+          if (buf === null) {
+            // V1-2: a read failure is not "no file". Previously any failure (EACCES/EBUSY/EMFILE/EIO)
+            // was treated as the file disappearing: quarantine/deletion/read-only branches were skipped,
+            // an empty WRITABLE database was created, and migrate() saved it over the real file.
+            // Now a non-ENOENT latches writing, like D1 in openDbImageAtStart, and migrate() below
+            // does not run at all. ENOENT remains the normal "no new database".
+            if (readCode !== "ENOENT") { this.mainImageUnreadable = true; this.mainImageUnreadCode = readCode; mainReadFailed = true; }
+            diagLog("ctor: database file " + (readCode !== "ENOENT" ? "NOT READ (" + (readCode || "no code") + ") — writing latched" : "vanished between existsSync and read"));
+          }
           else if (buf.length === 0) {
             // FENCE (path 2 of 6) + BAN FOR read-ONLY. A read-only instance has no right to touch
             // the database file: it does not own it.
@@ -1564,6 +1586,16 @@ class MemDB {
       try { this.db.run("PRAGMA busy_timeout = 5000"); } catch {}
     try { this.db.run("PRAGMA enable_load_extension = OFF"); } catch {}
       if (this.readOnly) diagLog("migrate: SKIP (read-only, foreign lock)");
+      else if (mainReadFailed) {
+        // V1-2 + tail of the previous wave: the main file EXISTS and is NOT READABLE. The mainImageUnreadable latch
+        // forbids writing to disk, but NOT building the schema in memory: migrate() skips
+        // the backup copy (mainImageUnreadable), and persistSync() at its end refuses
+        // (writeDbImage), so nothing goes to disk. Without this the empty in-memory database
+        // was left without a schema, and ANY read fell into "no such table". Without catch — like
+        // the D1 branch above: on an empty in-memory database migrate() must not fail, and if it did,
+        // that is an honest refusal, not a reason to silently continue without a schema.
+        this.migrate();
+      }
       else this.migrate();
     } catch (e) {
       // D3: the heartbeat is stopped FIRST, the lock is returned SECOND, and only then
@@ -1856,17 +1888,55 @@ class MemDB {
     if (!this.readOnly) return true;
     diagLog("lock: promote-to-writer attempt (" + reason + ")");
     this.lockWarned = false;
-    this.readOnly = false;
     this.holdsLock = false;
     this.acquireLock();
-    if (!this.holdsLock) { diagLog("lock: promote refused — the lock is still foreign"); return false; }
+    // V1-1: the main image is read and validated BEFORE closing the current database and BEFORE migrate().
+    // Previously a read failure (EACCES/EBUSY/EMFILE/EIO) was swallowed, an empty writable database was created,
+    // migrate() appended the schema to it and on the final persistSync() replaced the real file.
+    // Now an unreadable file latches writing (as in the constructor), and a corrupted header
+    // is rejected by SQLite arithmetic: no file is touched, and migrate() does not
+    // run. An empty database is created ONLY on ENOENT — there is nothing to lose there.
+    let reloadBuf: Buffer | null = null;
+    let refuseWhy = "";
+    if (!this.holdsLock) refuseWhy = "lock is still foreign";
+    else {
+      let readCode = "";
+      // V1-1: reading the main image is RETRIED on transient failures (EBUSY/EACCES/EPERM/
+      // EMFILE/ENFILE/EIO) — exactly as in readDbImageSlot. Previously one transient error
+      // (antivirus, OneDrive, a busy file) latched the instance into read-only forever, and all
+      // commands until restart silently answered persist-failed. The latch is set ONLY after
+      // attempts are exhausted; ENOENT and permanent codes are not retried (a retry would give the same outcome).
+      for (let attempt = 1; attempt <= DB_READ_ATTEMPTS; attempt++) {
+        try { reloadBuf = fs.readFileSync(this.dbPath); readCode = ""; break; }
+        catch (e) {
+          readCode = String((e as any)?.code || "");
+          reloadBuf = null;
+          if (readCode === "ENOENT" || DB_TRANSIENT_READ_CODES.indexOf(readCode) < 0 || attempt >= DB_READ_ATTEMPTS) break;
+          sleepSyncMs(DB_READ_RETRY_DELAY_MS[Math.min(attempt, DB_READ_RETRY_DELAY_MS.length - 1)] || 0);
+        }
+      }
+      if (reloadBuf === null && readCode !== "ENOENT") {
+        this.mainImageUnreadable = true;
+        this.mainImageUnreadCode = readCode;
+        refuseWhy = "main image NOT READ (" + (readCode || "no code") + ")";
+      } else if (reloadBuf !== null) {
+        const ar = sqliteHeaderArithmetic(reloadBuf);
+        if (!ar || reloadBuf.length !== ar.pageCount * ar.pageSize) refuseWhy = "main image header failed SQLite arithmetic";
+      }
+    }
+    if (refuseWhy) {
+      if (this.holdsLock) {
+        this.holdsLock = false;
+        try { if (this.lockPath) releaseLockFile(this.lockPath, this.lockToken); } catch {}
+      }
+      diagLog("lock: promote refused — " + refuseWhy);
+      return false;
+    }
+    this.readOnly = false;
     try {
       try { this.db.close(); } catch {}
       this.needsSave = false;
-      let buf: Buffer | null = null;
-      try { buf = fs.readFileSync(this.dbPath); } catch {}
-      const HDR2 = Buffer.from("SQLite format 3\0");
-      this.db = (buf && buf.length >= 16 && buf.slice(0, 16).equals(HDR2)) ? new this.SQL.Database(buf) : new this.SQL.Database();
+      this.db = reloadBuf ? new this.SQL.Database(reloadBuf) : new this.SQL.Database();
       try { this.db.run("PRAGMA busy_timeout = 5000"); } catch {}
       try { this.db.run("PRAGMA enable_load_extension = OFF"); } catch {}
       this.migrate();
@@ -1976,6 +2046,16 @@ class MemDB {
       diagLog(label + ": FENCE LOST → ✅ forbidden, file operations skipped");
       return { ok: false, error: "lock-lost: lock ownership lost, writing forbidden" };
     }
+    // V1-4: an image that did not reach disk with the previous write must go out BEFORE a new transaction.
+    // A transaction is committed in memory before persistSync(), so on a write failure the changes
+    // stay in memory with needsSave raised; the next command previously mixed its own
+    // changes with them and published BOTH sets as one image, even though the previous command had
+    // already returned a failure. Re-writing the SAME image is safe (this is the E7 contract);
+    // if it fails again, the new transaction does not start at all.
+    if (this.needsSave && !this.persistSync()) {
+      diagLog(label + ": PRE-PERSIST FAILED → new transaction not started, memory unchanged");
+      return { ok: false, error: "persist-failed" };
+    }
     try {
       this.transaction(fn);
     } catch (e) {
@@ -2056,7 +2136,7 @@ class MemDB {
    * (validateDbImage is not called, there is no file); the full check is paid only when the slot
    * is really occupied by something, that is, after a failed installation.
    */
-  private writeDbImage(data: Uint8Array): { ok: boolean; error: string } {
+  private writeDbImage(data: Uint8Array): { ok: boolean; error: string; slot?: string; slotSha?: string } {
     // D1: THE LAST LINE, and it stands BEFORE creating the temporary file. The image on disk was not
     // read ⇒ we do not know what lies at this path, and an unconditional rename(source, dbPath)
     // would destroy the only copy, and the "move the target into .prev" branch would not save us here:
@@ -2094,10 +2174,27 @@ class MemDB {
     for (let _attempt = 1; _attempt <= 3; _attempt++) {
       tmp = this.dbPath + ".tmp." + crypto.randomBytes(8).toString("hex");
       try { fs.writeFileSync(tmp, Buffer.from(data), { flag: "wx" }); _writeErr = null; break; }
-      catch (e) { _writeErr = e; if ((e as any)?.code !== "EEXIST") break; }
+      catch (e) {
+        _writeErr = e;
+        // V1-8: on a non-EEXIST failure the file was created by US ("wx") but is incomplete (ENOSPC etc.), and
+        // nobody else will list `.tmp.*` any more — remove it here, otherwise it stays forever.
+        // EEXIST means a foreign file: do not touch it, but try ANOTHER random name —
+        // otherwise an unconditional break made the three-attempt loop dead.
+        if ((e as any)?.code === "EEXIST") continue;
+        try { fs.unlinkSync(tmp); } catch {}
+        break;
+      }
     }
     if (_writeErr) return { ok: false, error: "tmp-write " + errMsg(_writeErr as Error).slice(0, 60) };
-    fsyncFileSync(tmp);
+    // V1-8: fsync sits BEFORE the try/finally below, so previously its failure (ENOSPC/EIO/EPERM) exited
+    // the function past the finally with cleanup and left the temp file we created forever.
+    // Now an incomplete/unconfirmed image is deleted, and the failure is returned in the usual form:
+    // the caller's needsSave stays raised, and a repeated write will create the file anew.
+    try { fsyncFileSync(tmp); }
+    catch (e) {
+      try { fs.unlinkSync(tmp); } catch {}
+      return { ok: false, error: "tmp-fsync " + errMsg(e).slice(0, 60) };
+    }
     // F6. THE WRITE OUTCOME IS HOISTED INTO A VARIABLE. The reason is structural, not cosmetic: step 7
     // lives in finally, and finally runs AFTER the return value is computed, and
     // it cannot amend it — `return { … }` has already fixed the object. Previously step 7 could
@@ -2107,8 +2204,11 @@ class MemDB {
     // would read "image left in the temporary file" in the diag log and "persist-failed" in the reply, and
     // would not know that a new, NAMED file appeared on disk. The outcome became a variable —
     // it is returned at the single point at the end, already after finally.
-    let outcome: { ok: boolean; error: string } = { ok: true, error: "" };
+    let outcome: { ok: boolean; error: string; slot?: string; slotSha?: string } = { ok: true, error: "" };
     let strandedImage = "";
+    // V1-5: where OUR image was left on failure (".pending" or ".recover.<ts>"). The provenance
+    // is known only here, so the address is returned to the caller together with the failure.
+    let ourSlot = "";
     // STEP 2: parking into <db>.pending. Exactly it makes the freshest image addressable BEFORE
     // the substitution: a crash between step 2 and step 3 leaves a valid image on disk under
     // a deterministic name, and the next startup will find it.
@@ -2119,7 +2219,7 @@ class MemDB {
         // Previously an unconditional rename stood here, and exactly it destroyed the newest complete image
         // of the database left in the slot after a failed installation.
         if (!slotIsParkable(pendingPath)) { const busy: any = new Error("slot is occupied by a valid image"); busy.code = "SLOT_BUSY"; throw busy; }
-        fs.renameSync(tmp, pendingPath); source = pendingPath;
+        fs.renameSync(tmp, pendingPath); source = pendingPath; ourSlot = pendingPath;
       }
       catch (e) { diagLog("db-write: parking into .pending failed (" + String((e as any)?.code || "") + ") — going on from the temporary file"); }
     } else {
@@ -2148,7 +2248,7 @@ class MemDB {
       // STEP 3. Unconditional unlink(target) BEFORE rename is FORBIDDEN: exactly it creates the window
       // in which the database file is absent while a valid image lies nearby. On a normal launch of a second
       // instance into this window, an empty database is created, and the first save overwrites everything.
-      try { fs.renameSync(source, this.dbPath); }
+      try { fs.renameSync(source, this.dbPath); ourSlot = ""; }
       catch (e) {
         const rc = String((e as any)?.code || "");
           if (DB_TARGET_BUSY_CODES.indexOf(rc) < 0) return { ok: false, error: "rename " + rc };
@@ -2168,7 +2268,7 @@ class MemDB {
     }
           catch (e2) { return { ok: false, error: "repark " + String((e2 as any)?.code || "") }; }
         // STEP 5.
-        try { fs.renameSync(source, this.dbPath); }
+        try { fs.renameSync(source, this.dbPath); ourSlot = ""; }
         catch (e3) {
           // STEP 6: rollback. Returning .prev into place is performed OUTSIDE the fence and MUST be
           // performed always: it is restoration of what we have just moved aside, not a write into
@@ -2217,7 +2317,7 @@ class MemDB {
             // by the number of accesses to the .pending name — parking call would become exactly that
             // unconditional overwrite which D4 removes from step 2.
             if (!slotIsParkable(pendingPath)) { const busy: any = new Error("slot is occupied by a valid image"); busy.code = "SLOT_BUSY"; throw busy; }
-            fs.renameSync(tmp, pendingPath); diagLog("db-write: image saved to .pending after a failed substitution");
+            fs.renameSync(tmp, pendingPath); ourSlot = pendingPath; diagLog("db-write: image saved to .pending after a failed swap");
           }
             catch (e) {
               // F6. DOUBLE REFUSAL — the most expensive scenario of this path: the image is valid and complete,
@@ -2236,6 +2336,7 @@ class MemDB {
                 // R1: we do not hand the selected slot to cleanup (see pruneDbSidecars).
                 pruneDbSidecars(this.dbPath, DB_RECOVER_PREFIX, DB_SIDECAR_KEEP, recoverPath);
                 diagLog("db-write: image saved to .recover after a failed parking — stranded-image=" + strandedImage);
+                ourSlot = recoverPath;
               }
               catch (e2) {
                 // A refusal here too means the image has NO name, and we must not lie about it:
@@ -2254,9 +2355,19 @@ class MemDB {
       // `stranded-image=<basename>`: the label is chosen so that a grep over the diag log finds the line
       // regardless of the Russian wording around it.
       if (strandedImage !== "") outcome.error = outcome.error + " stranded-image=" + strandedImage;
+      // V1-5: on failure, report where our image was left so the caller can resolve it.
+      // Together with the address, the SHA-256 of the EXACT written image is saved: before deleting the slot
+      // the caller must prove that our image lies there, not a foreign one (see cmdDelete).
+      if (!outcome.ok && ourSlot !== "") {
+        outcome.slot = ourSlot;
+        try { outcome.slotSha = crypto.createHash("sha256").update(Buffer.from(data)).digest("hex"); } catch (e) { outcome.slotSha = ""; }
+      }
       return outcome;
   }
   persistSync(): boolean {
+    // V1-5: the slot address belongs to ONE write attempt and does not outlive it.
+    this.lastPersistSlot = "";
+    this.lastPersistSlotSha = "";
     if (!this.needsSave) return true;
     if (this.skipReadOnly("persistSync")) return false;
     // FENCE: the last line before writing the full image over the DB file. persistSync
@@ -2283,6 +2394,8 @@ class MemDB {
         // remains armed EXACTLY as long as memory really diverges from disk.
         diagLog("persistSync: " + r.error + " — database file not destroyed, image in .pending");
         this.lastPersistReason = r.error;
+        this.lastPersistSlot = String(r.slot || "");
+        this.lastPersistSlotSha = String(r.slotSha || "");
         return false;
       }
       this.needsSave = false;
@@ -2305,6 +2418,10 @@ class MemDB {
   // string means "reason unknown", and the command then does NOT attribute any reason to the refusal:
   // an invented reason is worse than a missing one.
   persistFailHint(): string { return String(this.lastPersistReason || ""); }
+  // V1-5: address of the image left in the slot by the last failed write ("" — none).
+  persistFailSlot(): string { return String(this.lastPersistSlot || ""); }
+  // V1-5: SHA-256 of the image in persistFailSlot() ("" — image not confirmed, do not touch the slot).
+  persistFailSlotSha(): string { return String(this.lastPersistSlotSha || ""); }
   flush(): void { try { this.persistSync(); } catch {} }
   close(): void {
     // FIX-2: the heartbeat is stopped FIRST. Otherwise a tick could come after releaseLockFile
@@ -2342,7 +2459,18 @@ class MemDB {
   isSessionTombstoned(sessionName: string): boolean {
     try {
       const r = this.getRaw<Row>("SELECT name FROM session_tombstone WHERE name = ?", [String(sessionName || "")]);
-      return !!r;
+      if (r) return true;
+      // V2-6: on Windows a case variant of the name addresses the same MEMORY_*.md, so the tombstone
+      // is compared case-insensitively: SQLite TEXT compares BINARY by default, and
+      // a tombstone "Foo" would not block "foo". Comparison in JS — SQLite lower() does not fold
+      // non-ASCII (Cyrillic). The identity of existing sessions is not changed by this.
+      if (process.platform === "win32") {
+        const low = String(sessionName || "").toLowerCase();
+        for (const row of this.allRaw<Row>("SELECT name FROM session_tombstone")) {
+          if (String((row as any)?.name ?? "").toLowerCase() === low) return true;
+        }
+      }
+      return false;
     } catch (e) { return false; }
   }
   // FK safety: on the legacy schema messages.session_id → sessions.id;
@@ -2353,15 +2481,39 @@ class MemDB {
   // callers: saveCurrentSessionInner, cmdAttach, cmdSwitch, cmdNew and cmdRename. A guard in
   // one of them was bypassed by the other four: `delete X` → `attach X` from any tab →
   // the row is resurrected → autosave fills it, and the deleted session came back.
+  // V2-1: there is no silent success here any more. On the legacy schema sessions(id TEXT PK, name UNIQUE)
+  // the previous INSERT OR IGNORE on (id=sid, name) with id already taken (the tab previously lived under
+  // ANOTHER name) was a successful no-op: the new name did not appear in sessions, while bindings/ownprov
+  // and the st.name mirror had already moved to it, and the command reported success. Now:
+  //   * we do NOT rename a foreign/old row under id=sid (that would destroy the past name);
+  //   * id here is a surrogate, so when sid is taken we take a derived unique key;
+  //   * the appearance of a row with the wanted name is VERIFIED, and a failure throws (the caller's
+  //     transaction rolls back) instead of silently continuing.
   ensureSessionRow(sid: string, sessionName: string): void {
+    if (this.isSessionTombstoned(sessionName)) {
+      diagLog("ensureSessionRow: REFUSED resurrection of tombstoned '" + String(sessionName || "").slice(0, 40) + "' — row not created");
+      return;
+    }
     try {
-      if (this.isSessionTombstoned(sessionName)) {
-        diagLog("ensureSessionRow: REFUSED resurrection of tombstoned '" + String(sessionName || "").slice(0, 40) + "' — row not created");
-        return;
+      if (this.hasLegacySessionsId()) {
+        // Name already exists under any row? Then insert nothing and touch nobody.
+        if (!this.getRaw<Row>("SELECT name FROM sessions WHERE name = ?", [sessionName])) {
+          let rowId = String(sid);
+          if (this.getRaw<Row>("SELECT id FROM sessions WHERE id = ?", [rowId])) {
+            rowId = sid + "#" + sessionName;
+            let n = 2;
+            while (this.getRaw<Row>("SELECT id FROM sessions WHERE id = ?", [rowId])) rowId = sid + "#" + sessionName + "#" + n++;
+          }
+          this.runRaw("INSERT OR IGNORE INTO sessions(id, name) VALUES(?, ?)", [rowId, sessionName]);
+        }
+      } else this.runRaw("INSERT OR IGNORE INTO sessions(name) VALUES(?)", [sessionName]);
+      if (!this.getRaw<Row>("SELECT name FROM sessions WHERE name = ?", [sessionName])) {
+        throw new Error("sessions row not created for «" + String(sessionName || "").slice(0, 40) + "» (sid=" + String(sid || "").slice(0, 12) + ")");
       }
-      if (this.hasLegacySessionsId()) this.runRaw("INSERT OR IGNORE INTO sessions(id, name) VALUES(?, ?)", [sid, sessionName]);
-      else this.runRaw("INSERT OR IGNORE INTO sessions(name) VALUES(?)", [sessionName]);
-    } catch (e) { diagLog("ensureSessionRow warn " + errMsg(e).slice(0, 80)); }
+    } catch (e) {
+      diagLog("ensureSessionRow warn " + errMsg(e).slice(0, 80));
+      throw e;
+    }
   }
 
   // append-only INSERT OR IGNORE by (session_name, ext_id); H1: the caller checks changes()
@@ -2589,9 +2741,22 @@ function shadowSql(q: string): string {
         if (d === "\n") { out[i] = "\n"; i++; continue; }
         if (d === quote) {
           const nn = i + 1 < n ? q[i + 1] : "";
-          if ((quote === "'" && nn === "'") || (quote === '"' && nn === '"')) { out[i] = " "; out[i + 1] = " "; i += 2; continue; }
+          // V3-10: doubled quote — escape in all three SQLite dialects, including ``.
+          if (nn === quote) { out[i] = " "; out[i + 1] = " "; i += 2; continue; }
           out[i] = " "; i++; break;
         }
+        out[i] = " "; i++;
+      }
+      continue;
+    }
+    // V3-10: [identifier] (MSSQL style, SQLite accepts it): erased as a literal,
+    // otherwise `;`, `--` and `?` inside the brackets would be seen as SQL operators.
+    if (c === "[") {
+      out[i] = " "; i++;
+      while (i < n) {
+        const d = q[i];
+        if (d === "\n") { out[i] = "\n"; i++; continue; }
+        if (d === "]") { out[i] = " "; i++; break; }
         out[i] = " "; i++;
       }
       continue;
@@ -2629,12 +2794,20 @@ function stripSqlComments(q: string): string {
     if (quote) {
       out += c;
       if (c === quote) {
-        if ((quote === "'" && nx === "'") || (quote === '"' && nx === '"')) { out += nx; j += 2; continue; }
+        // V3-10: doubled quote ('' "" ``) — escape, we stay inside.
+        if (nx === quote) { out += nx; j += 2; continue; }
         quote = null;
       }
       j++; continue;
     }
     if (c === "'" || c === '"' || c === "`") { quote = c; out += c; j++; continue; }
+    // V3-10: [identifier] is copied whole: `--` and `;` inside are not a comment.
+    if (c === "[") {
+      out += c; j++;
+      while (j < n && q[j] !== "]") { out += q[j]; j++; }
+      if (j < n) { out += "]"; j++; }
+      continue;
+    }
     if (c === "-" && nx === "-") { out += " "; j += 2; while (j < n && q[j] !== "\n") j++; continue; }
     if (c === "/" && nx === "*") {
       out += " "; j += 2;
@@ -2668,10 +2841,15 @@ function guardSelectOnly(input: string): { ok: boolean; reason?: string; query?:
   const semis = outerSemis(noComments);
   let q: string;
   if (semis.length > 0) {
-    const last = semis[semis.length - 1];
-    const after = noComments.slice(last + 1);
-    if (semis.length === 1 && /^\s*$/.test(after)) q = noComments.slice(0, last).trim();
-    else return { ok: false, reason: "multi-statement" };
+    // V3-10: empty statements do not count as a second statement. SQLite executes
+    // `SELECT 1;;` (and `;;SELECT 1`) as one SELECT; the previous code required EXACTLY one `;`.
+    const segments: string[] = [];
+    let prev = 0;
+    for (const p of semis) { segments.push(noComments.slice(prev, p)); prev = p + 1; }
+    segments.push(noComments.slice(prev));
+    const nonEmpty = segments.filter(s => s.trim().length > 0);
+    if (nonEmpty.length !== 1) return { ok: false, reason: "multi-statement" };
+    q = nonEmpty[0].trim();
   } else q = noComments.trim();
   if (!q) return { ok: false, reason: "empty" };
   if (q.length > MAX_SQL_CHARS) return { ok: false, reason: "too-long" };
@@ -2680,7 +2858,12 @@ function guardSelectOnly(input: string): { ok: boolean; reason?: string; query?:
   if (first !== "SELECT" && first !== "WITH") return { ok: false, reason: "not-SELECT-only" };
   // F1: modifying CTEs are rejected at the guard level (before the applyAutoLimit wrapper).
   // shadowSql overwrites literals/comments: 'INSERT...' inside a string does not cause a false positive.
-  if (/\b(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(shadowSql(q))) return { ok: false, reason: "modifying-CTE" };
+  // V3-4: the word is caught by the GRAMMAR of the command (INSERT INTO / REPLACE INTO / DELETE FROM /
+  // UPDATE <table>), not by any occurrence: replace(text,'a','b') is a scalar function,
+  // not REPLACE INTO, and no longer gets a false modifying-CTE diagnosis.
+  if (/\b(?:insert\s+(?:or\s+\w+\s+)?into|replace\s+into|delete\s+from|update\s+(?:or\s+\w+\s+)?(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w.$]*))/i.test(shadowSql(q))) {
+    return { ok: false, reason: "modifying-CTE" };
+  }
   return { ok: true, query: q };
 }
 function applyAutoLimit(query: string): { wrapped: string; cap: number } {
@@ -2774,30 +2957,28 @@ function substituteSessionParams(q: string, cur: string): string {
   }
   return out;
 }
-function hasSessionNameColumn(rows: Row[], query?: string): boolean {
-  if (!rows.length) return true;
-  const _keys = Object.keys(rows[0] || {}).map(k => k.toLowerCase());
-  if (_keys.includes("session_name") || _keys.includes("session_id")) return true;
-  // G1-FTS: the messages_fts exemption is removed (F5 oracle: text output unsigned from foreign sessions).
-  // The FTS index contains the texts of all sessions — without JOIN attribution a row is not signed.
-  // We require session_name (v8) or session_id (legacy) in every output row.
-  const sh = shadowSql(String(query || "")).toLowerCase();
-  if (/\bmessages_fts\b/.test(sh)) return false;
-  // C5 (G1 rare): below are only non-FTS exemptions (catalog); FTS is already rejected above.
-  // H2 attribution: exemptions for aggregates/ GROUP BY are REMOVED — an aggregate without
-  // session_name in the output is rejected; aggregates must do GROUP BY session_name
-  // (see guardAttribution below). The catalog (sessions/bindings/_meta/sqlite_*) — without
-  // session_name by schema, remains exempt.
-  // H1: hasFtsScope (pre-execution FTS block) is removed entirely — FTS over all sessions
-  // is legitimate; the post-check below (attribution) remains: bare FTS without session_name
-  // in the output is rejected (JOIN messages is needed to sign rows).
-  if (/\bfrom\s+(sessions|bindings|sqlite_master|sqlite_schema)\b/.test(sh)) return true;
-  if (/\bfrom\s+_meta\b/.test(sh)) return true;
-  return false;
+// V3-9: parameter check BEFORE execution, by a single function (a test cuts it too).
+// sql.js binds an unbound named parameter to NULL without an error, so
+// @1 / :1 passed the old allowlist (`:([A-Za-z_]\w*)` did not match a digit) and silently
+// gave 0 rows ("❌ Not found") instead of an honest refusal. EXACTLY
+// :current / :name are allowed; numeric and any other named forms are rejected.
+// Returns the refusal text or null.
+function sqlUnsupportedParam(shadow: string): string | null {
+  const sh = String(shadow || "");
+  const named = Array.from(sh.matchAll(/:([A-Za-z0-9_$]+)/g)).map(m => ":" + m[1]);
+  for (const p of named) {
+    if (p !== ":current" && p !== ":name") return "❌ Only named parameters :current / :name are allowed (" + p + " is forbidden).";
+  }
+  if (sh.includes("?")) return "❌ Only named parameters :current / :name are allowed (positional ? is forbidden).";
+  const mAt = /@([A-Za-z0-9_$]+)/.exec(sh);
+  if (mAt) return "❌ Only named parameters :current / :name are allowed (@" + mAt[1] + " is forbidden).";
+  const mDol = /\$([A-Za-z0-9_$]+)/.exec(sh);
+  if (mDol) return "❌ Only named parameters :current / :name are allowed ($" + mDol[1] + " is forbidden).";
+  return null;
 }
 
 // H1: hasFtsScope is removed entirely — FTS search over all sessions is legitimate without JOIN/filter/flag.
-// Row attribution — post-check hasSessionNameColumn + header/footer in cmdSql.
+// Row attribution — post-check against the result data (j2FindKeys/k1ResolveIdKey) + header/footer in cmdSql.
 // H3: the self-signed flag allow_cross_session is REMOVED together with the function (there are no bypass flags).
 
 // G2 count-DoS cap (F5 ses_f4b4a6344ffehSoUcqza6M0HAi): COUNT(*) over the cross-join
@@ -2811,7 +2992,10 @@ function hasSessionNameColumn(rows: Row[], query?: string): boolean {
 // H2/H3 use isAggregateQuery/targetsLargeTable/hasMultiSource as utilities (not refusals).
 function isAggregateQuery(shadowLower: string): boolean {
   const sh = String(shadowLower || "").toLowerCase();
-  if (/\b(count|sum|avg|min|max)\s*\(/.test(sh)) return true;
+  // V3-11: the aggregate list is extended: group_concat/string_agg, json_group_array/object,
+  // jsonb_group_array/object, total. Otherwise group_concat(text) without GROUP BY session_name
+  // passed the gate and signed foreign texts with the name of an arbitrary row.
+  if (/\b(count|sum|avg|min|max|total|group_concat|string_agg|json_group_array|json_group_object|jsonb_group_array|jsonb_group_object)\s*\(/.test(sh)) return true;
   if (/\bgroup\s+by\b/.test(sh)) return true;
   return false;
 }
@@ -2823,7 +3007,9 @@ function targetsLargeTable(shadowLower: string): boolean {
 // Works on shadow (literals/comments overwritten), parentheses are accounted for.
 function hasMultiSource(shadowLower: string): boolean {
   const sh = String(shadowLower || "").toLowerCase();
-  const stopRe = /^(where|group\s+by|order\s+by|limit|offset|having|window|union|except|intersect|values)\b/;
+  // V3-6: a space is NOT part of the accumulated token. Previously "messages limit 5" glued into
+  // one token, the stop word `limit` did not fire until the comma, and LIMIT 5, 10 was counted as a join.
+  const stopWord = /^(where|limit|offset|having|window|union|except|intersect|values)$/;
   let idx = 0;
   while (true) {
     const m = /\bfrom\b/g;
@@ -2833,30 +3019,24 @@ function hasMultiSource(shadowLower: string): boolean {
     let i = f.index + 4;
     let depth = 0;
     let tok = "";
-    const flushTok = (): string => { const t = tok.trim(); tok = ""; return t; };
+    let prev = "";
+    const flushTok = (): boolean => {
+      const t = tok.trim();
+      tok = "";
+      if (!t) return false;
+      if (t === "by" && (prev === "order" || prev === "group")) return true;
+      if (stopWord.test(t)) return true;
+      if (/(^|\s)join$/.test(t)) return true;
+      prev = t;
+      return false;
+    };
     while (i < sh.length) {
       const c = sh[i];
       if (c === "(") { flushTok(); depth++; i++; continue; }
       if (c === ")") { flushTok(); if (depth === 0) break; depth--; i++; continue; }
       if (depth === 0 && c === ",") return true;
-      if (/[a-z0-9_ ]/.test(c)) {
-        tok += c;
-        const t = tok.trim();
-        // check stop words and join at a word boundary
-        if (/(^|\s)join$/.test(t)) return true;
-        if (stopRe.test(t)) break;
-        // cap the token length so it does not grow indefinitely
-        if (tok.length > 24) tok = tok.slice(-24);
-        i++;
-        continue;
-      }
-      if (depth === 0 && /\s/.test(c)) {
-        const t = flushTok();
-        if (t && stopRe.test(t)) break;
-        // a space-separated join is already caught above via tok; here we reset
-        i++;
-        continue;
-      }
+      if (/[a-z0-9_]/.test(c)) { tok += c; i++; continue; }
+      if (/\s/.test(c)) { if (flushTok()) break; i++; continue; }
       flushTok();
       i++;
     }
@@ -2878,7 +3058,7 @@ function hasMultiSource(shadowLower: string): boolean {
 // ========== 4b. H2 ATTRIBUTION (wave1/h2): read isolation removed, instead of a ban — a signature ==========
 // Structural decision: output always contains session_name (for aggregates —
 // GROUP BY session_name), header "own session: <name>", footer "own: N · foreign: M".
-// Empty result — header+footer with zeros (hasSessionNameColumn([]) === true, cmdSql counts 0/0).
+// Empty result — header+footer with zeros (cmdSql: rows.length === 0 → "❌ Not found").
 const H2_ATTR_TABLES = ["messages", "messages_fts"];
 function h2TargetsAttr(shadowLower: string): boolean {
   const sh = String(shadowLower || "").toLowerCase();
@@ -2890,7 +3070,12 @@ function h2IsCatalogOnly(shadowLower: string): boolean {
   return /\b(sessions|bindings|_meta|sqlite_master|sqlite_schema)\b/.test(sh);
 }
 function h2HasGroupBySession(shadowLower: string): boolean {
-  return /group\s+by[^;]*session_name/i.test(String(shadowLower || ""));
+  // V3-5: only the GROUP BY LIST (up to ORDER BY/HAVING/LIMIT/WINDOW/UNION/;), otherwise
+  // `GROUP BY role ORDER BY session_name` counted session_name from ORDER BY.
+  const sh = String(shadowLower || "");
+  const m = /group\s+by\s+([\s\S]*?)(?=\border\s+by\b|\bhaving\b|\blimit\b|\bwindow\b|\bunion\b|\bexcept\b|\bintersect\b|;|$)/i.exec(sh);
+  if (!m) return false;
+  return /\bsession_name\b/i.test(m[1]);
 }
 // select-list (the text between the outer SELECT and the outer FROM at depth 0 in shadow).
 // Returns { hasStar, hasSession }. DISTINCT/comments are already overwritten in shadow, but
@@ -2898,11 +3083,13 @@ function h2HasGroupBySession(shadowLower: string): boolean {
 function h2SelectListInfo(query: string): { hasStar: boolean; hasSession: boolean; isAmbiguous: boolean } {
   const q = String(query || "");
   const sh = shadowSql(q);
-  const mSel = /\bselect\b/i.exec(sh);
-  const mFrom = /\bfrom\b/i.exec(sh);
-  if (!mSel || !mFrom || mFrom.index < mSel.index) return { hasStar: false, hasSession: false, isAmbiguous: true };
-  const listOrig = q.slice(mSel.index + 6, mFrom.index);
-  const listSh = sh.slice(mSel.index + 6, mFrom.index);
+  // V3-7: take the OUTER SELECT..FROM (skipping CTEs/subqueries), not the first one found:
+  // otherwise WITH x AS (SELECT * FROM messages) SELECT * FROM x, sessions saw `*` from the CTE.
+  const r = k1OuterSelectRange(sh);
+  if (!r) return { hasStar: false, hasSession: false, isAmbiguous: true };
+  const end = r.from >= 0 ? r.from : sh.length;
+  const listOrig = q.slice(r.sel + 6, end);
+  const listSh = sh.slice(r.sel + 6, end);
   // subquery in the select-list (parentheses) — ambiguous, do not rewrite automatically
   if (/[()]/.test(listSh)) return { hasStar: false, hasSession: /session_(name|id)/i.test(listOrig), isAmbiguous: true };
   return {
@@ -2910,6 +3097,34 @@ function h2SelectListInfo(query: string): { hasStar: boolean; hasSession: boolea
     hasSession: /session_(name|id)/i.test(listOrig),
     isAmbiguous: false,
   };
+}
+// V3-7: FROM part of the OUTER SELECT (lowercase) or null.
+function h2OuterFromPart(query: string): string | null {
+  try {
+    const sh = shadowSql(query);
+    const r = k1OuterSelectRange(sh);
+    if (!r || r.from < 0) return null;
+    return sh.slice(r.from + 4, k1FromEnd(sh, r.from)).toLowerCase();
+  } catch { return null; }
+}
+// V3-7: whether `*` from outer sources yields a session_name column. Direct messages/bindings
+// have it; a CTE is checked recursively against its body (star + sources).
+function h2StarHasSession(query: string, depth = 0): boolean {
+  if (depth > 4) return false;
+  try {
+    const fromPart = h2OuterFromPart(query);
+    if (fromPart === null) return false;
+    if (/\b(messages|bindings)\b/.test(fromPart)) return true;
+    const ctes = k1ParseCtes(query);
+    for (const [name, cte] of ctes) {
+      if (!new RegExp("\\b" + name + "\\b").test(fromPart)) continue;
+      if (/\bsession_name\b/i.test(cte.bodyShadow)) return true;
+      const inner = k1OuterSelectRange(cte.bodyShadow);
+      const listSh = inner ? cte.bodyShadow.slice(inner.sel + 6, inner.from >= 0 ? inner.from : cte.bodyShadow.length) : "";
+      if (/(^|[\s,])\*/.test(listSh) && h2StarHasSession(cte.bodyOrig, depth + 1)) return true;
+    }
+    return false;
+  } catch { return false; }
 }
 // H2-guard: called in cmdSql FIRST (H1: guardAggregate removed; H3 guardH3Limits goes second).
 // Catalog and queries outside ATTR tables — ok. An aggregate over ATTR tables without
@@ -2929,7 +3144,10 @@ function guardAttribution(query: string): { ok: boolean; reason?: string; messag
   }
   if (hasMultiSource(sh)) {
     const info = h2SelectListInfo(q);
-    if (!info.hasSession) {
+    // V3-7: `*` from messages/bindings already contains session_name (including via a CTE) —
+    // we do not require an explicit list where the column is actually in the output.
+    const starAttributed = info.hasStar && h2StarHasSession(q);
+    if (!info.hasSession && !starAttributed) {
       return {
         ok: false, reason: "h2-join-no-attribution",
         message: "❌ JOIN without attribution rejected (H2): add session_name for each side (e.g. m.session_name, f.session_name) or the resulting session_name in SELECT.",
@@ -2946,11 +3164,12 @@ function autoAddSessionName(query: string): string {
   const q = String(query || "");
   const sh = shadowSql(q).toLowerCase();
   if (h2IsCatalogOnly(sh) || !h2TargetsAttr(sh)) return q;
-  // L2: bare FTS (only messages_fts, without messages) has no
-  // session_name column — auto-adding gave "no such column". We skip it,
-  // the post-check in cmdSql will honestly return "without attribution" instead of an SQL failure.
-  // \bmessages\b does not match messages_fts ("_" is a word char), so the check is exact.
-  if (/\bmessages_fts\b/.test(sh) && !/\bmessages\b/.test(sh)) return q;
+  // L2/V3-8: the decision is made on the OUTER FROM, not on the presence of the word messages
+  // anywhere. If the first source of the outer FROM is messages_fts (it has no session_name),
+  // auto-adding would give "no such column: session_name"; messages in a WHERE subquery
+  // does not make the outer table messages.
+  const outerFrom = h2OuterFromPart(q);
+  if (outerFrom !== null && /^\s*messages_fts\b/.test(outerFrom) && !/\bmessages\b/.test(outerFrom)) return q;
   if (isAggregateQuery(sh) || hasMultiSource(sh)) return q;
   if (/^\s*with\b/i.test(sh)) return q;
   const info = h2SelectListInfo(q);
@@ -3364,19 +3583,245 @@ function k1ResolveIdKey(rows: Row[], query: string): { idKey: string | null; for
 // - deep OFFSET (> H3_OFFSET_CAP) → refusal;
 // - COUNT(*)/aggregate over a large table (messages/messages_fts) without a trailing
 //   LIMIT in the query text → refusal (the outer LIMIT from applyAutoLimit does not save an aggregate).
+// V3-1: SQLite executes a self-referencing CTE as recursive EVEN WITHOUT the word RECURSIVE
+// (WITH c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c hangs forever,
+// while the WITH RECURSIVE variant was already rejected by the gate). Therefore the CTE name from k1ParseCtes is looked up in
+// ITS OWN body: a reference in a source position (FROM/JOIN). A mere occurrence of the word in the body
+// is not enough — a CTE with an alias/column of the same name (SELECT 1 AS c) is not recursive.
+// Quoted forms ("c", `c`, [c]) are erased by shadow as literals, so they are checked
+// against the original body; this prevents hiding a self-reference in quotes.
+function h3CteSelfRef(name: string, cte: K1Cte): boolean {
+  const low = name.toLowerCase();
+  const isWord = (ch: string): boolean => /[A-Za-z0-9_$]/.test(ch);
+  const matchParen = (s: string, at: number): number => {
+    let d = 0;
+    for (let j = at; j < s.length; j++) {
+      if (s[j] === "(") d++;
+      else if (s[j] === ")") { d--; if (d === 0) return j; }
+    }
+    return -1;
+  };
+  // CTE name in a source position. The bare form is compared against shadow; the quoted one ("c", `c`, [c]) is
+  // masked as a literal there, so it is checked against the original AT THE SAME position (lengths match).
+  const isNameAt = (sh: string, or: string, at: number): boolean => {
+    if (sh[at] === " ") {
+      const q = or[at];
+      if (q !== '"' && q !== "`" && q !== "[") return false;
+      const e = or.indexOf(q === "[" ? "]" : q, at + 1);
+      return e > at && or.slice(at + 1, e).toLowerCase() === low;
+    }
+    const tm = /^[A-Za-z_]\w*/.exec(sh.slice(at));
+    return !!tm && tm[0].toLowerCase() === low;
+  };
+  // List of sources of the FROM clause (or of the parenthesised content): elements are separated by comma/JOIN at
+  // depth 0. A reference in an element position after ANY number of brackets is a self-reference: SQLite executes
+  // this even without the word RECURSIVE (the input hangs on real execution). An element alias is not counted as a name:
+  // for `t AS c` the first token is t.
+  const listSelfRef = (sh: string, or: string, depth: number): boolean => {
+    if (depth > 10) return false;
+    const parts: [number, number][] = [];
+    let start = 0, d = 0;
+    const lowSh = sh.toLowerCase();
+    for (let i = 0; i < sh.length; i++) {
+      const c = sh[i];
+      if (c === "(") d++;
+      else if (c === ")") d = Math.max(0, d - 1);
+      else if (d === 0) {
+        if (c === ",") { parts.push([start, i]); start = i + 1; }
+        else if (lowSh.startsWith("join", i) && !isWord(sh[i - 1] || " ") && !isWord(sh[i + 4] || " ")) {
+          parts.push([start, i]); start = i + 4; i += 3;
+        }
+      }
+    }
+    parts.push([start, sh.length]);
+    for (const [a, b] of parts) {
+      let i = a;
+      while (i < b && sh[i] === " " && or[i] === " ") i++;
+      if (i >= b) continue;
+      if (sh[i] === "(") {
+        const close = matchParen(sh, i);
+        if (close < 0 || close >= b) continue;
+        if (listSelfRef(sh.slice(i + 1, close), or.slice(i + 1, close), depth + 1)) return true;
+        continue;
+      }
+      if (isNameAt(sh, or, i)) return true;
+    }
+    return false;
+  };
+  const scanFroms = (sh: string, or: string, depth: number): boolean => {
+    if (depth > 10) return false;
+    const lowSh = sh.toLowerCase();
+    for (let i = 0; i < sh.length; i++) {
+      if (!lowSh.startsWith("from", i)) continue;
+      if (isWord(sh[i - 1] || " ") || isWord(sh[i + 4] || " ")) continue;
+      const end = k1FromEnd(sh, i);
+      if (listSelfRef(sh.slice(i + 4, end), or.slice(i + 4, end), depth + 1)) return true;
+    }
+    return false;
+  };
+  return scanFroms(cte.bodyShadow, cte.bodyOrig, 0);
+}
+function h3HasSelfReferencingCte(origQ: string): boolean {
+  try {
+    for (const [name, cte] of k1ParseCtes(origQ)) if (h3CteSelfRef(name, cte)) return true;
+  } catch { /* parsing failed -> old behaviour (literal RECURSIVE only) */ }
+  return false;
+}
+// V3-3: allocating builtins with a LARGE constant argument: hex(zeroblob(500000000))
+// eats gigabytes of RSS, and sql.js is synchronous and an allocation cannot be interrupted. Threshold 10 MB:
+// legitimate zeroblob(16)/randomblob(8)/printf('%05d') pass.
+// hex/quote/unhex are covered transitively (their danger = the argument size), but a direct
+// large literal inside them is rejected too. An expression argument (zeroblob(n*1e6))
+// is statically unprovable — a residual risk noted by the audit.
+const H3_BIG_ALLOC_BYTES = 10_000_000;
+// V3-3: EVERY numeric token is parsed, not just the first: the previous exec() saw only the first
+// number, so zeroblob(1*1000000000) and zeroblob(9e6+2e6) passed. The token understands
+// `_` separators (10_000_000), hex (0x3B9ACA00 via BigInt) and exponent (5e8).
+// Everything is nested inside the function deliberately: test suites cut declarations one by one,
+// and a separate helper next to h3BigNumIn would be undefined in their scope.
+function h3BigNumIn(s: string): boolean {
+  const NUM = "0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d+)?";
+  const val = (tok: string): number | null => {
+    try {
+      if (/^0x/i.test(tok)) return Number(BigInt(tok.replace(/_/g, "")));
+      const v = Number(tok.replace(/_/g, ""));
+      return Number.isFinite(v) ? v : null;
+    } catch { return null; }
+  };
+  const src = String(s || "");
+  // 1. Any single token above the threshold.
+  const tokRe = new RegExp(NUM, "g");
+  let m: RegExpExecArray | null;
+  while ((m = tokRe.exec(src)) !== null) {
+    const v = val(m[0]);
+    if (v !== null && v >= H3_BIG_ALLOC_BYTES) return true;
+  }
+  // 2. A simple arithmetic expression (numbers only, + - * / % and parentheses) is evaluated:
+  //    for 1000000*1000 and 9e6+2e6 no single token is large, but the value is huge. If the
+  //    expression contains an identifier/function, it is unprovable and remains a residual risk.
+  const parts: string[] = [];
+  const allRe = new RegExp(NUM + "|[()+\\-*/%]", "g");
+  let pos = 0;
+  while ((m = allRe.exec(src)) !== null) {
+    if (/\S/.test(src.slice(pos, m.index))) return false; // foreign character: expression unprovable
+    parts.push(m[0]);
+    pos = m.index + m[0].length;
+  }
+  if (/\S/.test(src.slice(pos)) || parts.length === 0) return false;
+  let i = 0;
+  const primary = (): number | null => {
+    const t = parts[i];
+    if (t === "(") { i++; const v = expr(); if (v === null || parts[i] !== ")") return null; i++; return v; }
+    if (t === undefined) return null;
+    const v = val(t);
+    if (v === null) return null;
+    i++; return v;
+  };
+  const unary = (): number | null => {
+    const t = parts[i];
+    if (t === "+" || t === "-") { i++; const v = unary(); return v === null ? null : (t === "-" ? -v : v); }
+    return primary();
+  };
+  const term = (): number | null => {
+    let v = unary();
+    if (v === null) return null;
+    for (;;) {
+      const t = parts[i];
+      if (t !== "*" && t !== "/" && t !== "%") return v;
+      i++;
+      const r = unary();
+      if (r === null) return null;
+      v = t === "*" ? v * r : t === "/" ? v / r : v % r;
+    }
+  };
+  const expr = (): number | null => {
+    let v = term();
+    if (v === null) return null;
+    for (;;) {
+      const t = parts[i];
+      if (t !== "+" && t !== "-") return v;
+      i++;
+      const r = term();
+      if (r === null) return null;
+      v = t === "+" ? v + r : v - r;
+    }
+  };
+  const out = expr();
+  return i === parts.length && out !== null && Math.abs(out) >= H3_BIG_ALLOC_BYTES;
+}
+function h3HasBigAlloc(shadowLower: string, origQ?: string): boolean {
+  const sh = String(shadowLower || "");
+  // V3-3: the argument is taken up to the MATCHING parenthesis (nesting-aware), not the first 48 characters:
+  // otherwise a large number at the tail of a long argument did not get into the scanning window.
+  const scanCall = (fnRe: RegExp): boolean => {
+    let m: RegExpExecArray | null;
+    while ((m = fnRe.exec(sh)) !== null) {
+      const start = m.index + m[0].length;
+      let d = 1, j = start;
+      while (j < sh.length && d > 0) { const c = sh[j]; if (c === "(") d++; else if (c === ")") d--; j++; }
+      if (h3BigNumIn(sh.slice(start, d === 0 ? j - 1 : j))) return true;
+    }
+    return false;
+  };
+  if (scanCall(/\b(zeroblob|randomblob)\s*\(/gi)) return true;
+  // printf is checked on comment-free text (the format literal is erased by shadow entirely).
+  const src = origQ !== undefined ? stripSqlComments(String(origQ || "")) : sh;
+  const pm = /\bprintf\s*\(\s*'([^']*)'/gi;
+  let m: RegExpExecArray | null;
+  while ((m = pm.exec(src)) !== null) {
+    const fmt = m[1];
+    for (const d of fmt.match(/\d+/g) || []) if (Number(d) >= H3_BIG_ALLOC_BYTES) return true;
+    // V3-3: '*' takes width/precision from a NUMERIC argument: printf('%*d', 1000000000, 1)
+    // allocates as much as '%1000000000d', even though there are no large digits in the format.
+    if (fmt.indexOf("*") >= 0) {
+      // Arguments go up to the MATCHING call parenthesis; strings are taken into account so that ')' inside a literal
+      // or a nested call does not cut the parse short.
+      const open = src.indexOf("(", m.index);
+      let d = 0, end = src.length, q: string | null = null;
+      for (let j = open; open >= 0 && j < src.length; j++) {
+        const ch = src[j];
+        if (q) { if (ch === q) q = null; continue; }
+        if (ch === "'" || ch === '"' || ch === "`") { q = ch; continue; }
+        if (ch === "(") d++;
+        else if (ch === ")") { d--; if (d === 0) { end = j; break; } }
+      }
+      // M2: string literals of arguments are not numbers: printf('%*s', 5, '10000000') does not allocate
+      // 10 MB, even though the digits in the %s value are large. A number hidden in quotes IN THE WIDTH POSITION
+      // ('%*d', '1000000000', 1) remains a residual risk — as does an expression argument above.
+      const noStrings = (t: string): string => {
+        let out = "", q: string | null = null;
+        for (let j = 0; j < t.length; j++) {
+          const ch = t[j];
+          if (q) {
+            if (ch === q) { if (t[j + 1] === q) j++; else q = null; }
+            out += " "; continue;
+          }
+          if (ch === "'" || ch === '"' || ch === "`") { q = ch; out += " "; continue; }
+          out += ch;
+        }
+        return out;
+      };
+      if (open >= 0 && h3BigNumIn(noStrings(src.slice(open + 1, end)))) return true;
+    }
+  }
+  if (scanCall(/\b(hex|unhex|quote)\s*\(/gi)) return true;
+  return false;
+}
 function isH3Heavy(query: string, shadowLower?: string): { heavy: boolean; reason?: string } {
   const q = String(query || "");
   const sh = String(shadowLower ?? shadowSql(q).toLowerCase()).toLowerCase();
   if (/\bwith\s+recursive\b/.test(sh)) return { heavy: true, reason: "recursive-CTE" };
+  if (h3HasSelfReferencingCte(q)) return { heavy: true, reason: "recursive-CTE" };
+  if (h3HasBigAlloc(sh, q)) return { heavy: true, reason: "alloc-heavy" };
   return { heavy: false };
 }
 function guardH3Limits(query: string): { ok: boolean; reason?: string; offset?: number; cap?: number } {
   const q = String(query || "");
   const sh = shadowSql(q);
   const shLower = sh.toLowerCase();
-  // H3: recursive CTE — obviously heavy → refusal.
+  // H3: recursive CTE / large allocation — obviously heavy → refuse.
   const heavy = isH3Heavy(q, shLower);
-  if (heavy.heavy) return { ok: false, reason: "h3-recursive-CTE" };
+  if (heavy.heavy) return { ok: false, reason: heavy.reason === "alloc-heavy" ? "h3-alloc-heavy" : "h3-recursive-CTE" };
   // H3: OFFSET-cap — parse the trailing top-level LIMIT/OFFSET (the same grammar as in applyAutoLimit).
   const m = sh.match(/(?:\bLIMIT\s+(\d+)(?:\s*,\s*(\d+)|\s+\bOFFSET\s+(\d+))?|\bOFFSET\s+(\d+))\s*$/i);
   let offset = 0;
@@ -3397,6 +3842,20 @@ function guardH3Limits(query: string): { ok: boolean; reason?: string; offset?: 
   // filtered heavy aggregates without LIMIT (full scan) — we require LIMIT.
   if (isAggregateQuery(shLower) && targetsLargeTable(shLower) && !/\blimit\b/i.test(sh)) {
     return { ok: false, reason: "h3-aggregate-no-limit", offset };
+  }
+  // V3-2: cross product over a large table + ORDER BY. ORDER BY without an index forces
+  // SQLite to materialise and sort the WHOLE product before the outer LIMIT from
+  // applyAutoLimit (N=250 → 1.3 s; N≈5247 → hours). order by a.id/rowid is satisfied
+  // by the scan order and with LIMIT stops early, so a "safe" ORDER BY (only
+  // id/rowid terms) with LIMIT in the text is allowed; everything else is refused.
+  if (targetsLargeTable(shLower) && hasMultiSource(shLower)) {
+    const mo = /\border\s+by\b([\s\S]*?)(?=\blimit\b|\boffset\b|;|$)/i.exec(sh);
+    if (mo) {
+      const terms = mo[1].split(",").map(t => t.trim()).filter(Boolean);
+      const safeOrder = terms.length > 0 && terms.every(t => /^(?:[A-Za-z_]\w*\.)?(id|rowid|oid|_rowid_)\s*(?:asc|desc)?$/i.test(t));
+      const hasLimit = /\blimit\b/i.test(sh);
+      if (!hasLimit || !safeOrder) return { ok: false, reason: "h3-multisource-orderby", offset };
+    }
   }
   return { ok: true, offset };
 }
@@ -3507,6 +3966,41 @@ export default (async (ctx: PluginInput) => {
     }
     return s;
   }
+  // V2-6: on Windows "Foo" and "foo" address ONE MEMORY_*.md file, but in SQLite (TEXT, BINARY)
+  // they are different rows: a tombstone "Foo" does not block "foo", and attach/switch/new/rename create
+  // a second session on the same file. Conservatively we REJECT a case collision of the name, without changing
+  // the identity of already existing sessions (fold or case migration is forbidden).
+  // Returns the conflicting name or null. On non-Windows the check does not apply: there they are different files.
+  // V2-6 (refinement): `ignore` excludes the current name of the session being renamed (rename Foo → foo
+  // must not see Foo itself), and `origin.dbHit` distinguishes a collision with an ENTITY in the DB (refusal) and
+  // a collision only with an orphaned MEMORY_*.md file (warning: the file is written with the wx
+  // flag and is not overwritten, so the operation cannot be blocked forever).
+  function caseCollisionName(target: string, ignore?: string | null, origin?: { dbHit: boolean }): string | null {
+    if (process.platform !== "win32") return null;
+    const low = String(target || "").toLowerCase();
+    if (!low) return null;
+    const dbCands: string[] = [];
+    const fileCands: string[] = [];
+    try { for (const r of db.allRaw<Row>("SELECT name FROM sessions")) dbCands.push(String((r as any)?.name ?? "")); } catch (e) { }
+    try { for (const r of db.allRaw<Row>("SELECT session_name FROM bindings")) dbCands.push(String((r as any)?.session_name ?? "")); } catch (e) { }
+    try { for (const r of db.allRaw<Row>("SELECT name FROM session_tombstone")) dbCands.push(String((r as any)?.name ?? "")); } catch (e) { }
+    try {
+      const wantExact = "MEMORY_" + target + ".md";
+      const wantLow = wantExact.toLowerCase();
+      for (const n of fs.readdirSync(getMemoriesDirV5(directory))) {
+        if (String(n).toLowerCase() === wantLow && n !== wantExact) fileCands.push(String(n).replace(/^MEMORY_/i, "").replace(/\.md$/i, ""));
+      }
+    } catch (e) { }
+    const match = (cands: string[], dbHit: boolean): string | null => {
+      for (const c of cands) {
+        if (!c || c === target) continue;
+        if (ignore && c.toLowerCase() === String(ignore).toLowerCase()) continue;
+        if (c.toLowerCase() === low) { if (origin) origin.dbHit = dbHit; return c; }
+      }
+      return null;
+    };
+    return match(dbCands, true) ?? match(fileCands, false);
+  }
   function withCommandWrite(label: string, fn: () => void): { ok: boolean; error?: string } {
     const result = db.withWrite(label, fn);
     if (result.ok) {
@@ -3594,6 +4088,26 @@ export default (async (ctx: PluginInput) => {
       let wrote = 0;
       if (state.name !== entryName) { diagLog('save: ABORT pre-commit stale'); return false; }
       const wr = db.withWrite("save", () => {
+        // V2-11: the in-memory name could diverge from the DB binding: another process rebound
+        // the name while this instance was read-only, and withWrite may have just run
+        // promoteToWriter() and re-read the DB from disk. The check is placed AFTER promotion (inside
+        // the closure), otherwise it would compare against a stale image. On mismatch we do not write:
+        // the tab's history would go under a foreign name. A read error does not cancel the check.
+        let boundName: string | null = null;
+        let bindProbeErr = "";
+        try {
+          const bound = db.getRaw<Row>("SELECT session_name FROM bindings WHERE session_id = ?", [sessionID]);
+          boundName = bound ? String((bound as any).session_name || "") : "";
+        } catch (e) { boundName = null; bindProbeErr = errMsg(e).slice(0, 60); }
+        // V2-11: "no row in bindings" (boundName = "") and "could not read" (boundName = null) are
+        // DIFFERENT cases. The previous code skipped the check on a read error (fail-open), and the tab
+        // wrote history under a name nobody had confirmed. Now a read error is a refusal.
+        if (boundName === null) {
+          throw new Error("binding-read-failed: " + (bindProbeErr || "no code") + " state='" + String(sname).slice(0, 40) + "'");
+        }
+        if (boundName !== String(sname)) {
+          throw new Error("binding-mismatch: state=«" + String(sname).slice(0, 40) + "» db=«" + boundName.slice(0, 40) + "»");
+        }
         // D2: the sessions row is guaranteed regardless of buffer non-emptiness.
         db.ensureSessionRow(sessionID, sname);
         for (const it of items) {
@@ -3618,6 +4132,21 @@ export default (async (ctx: PluginInput) => {
         }
       });
       if (!wr.ok) {
+        // V2-11: the DB binding diverged from the in-memory name. Writing is forbidden (the transaction is already
+        // rolled back), and the tab state must reflect this, otherwise the next attempt
+        // will repeat exactly the same write under a foreign name.
+        // The error comes from withWrite as errMsg(e), and for an Error that is a STACK starting with
+        // "Error: binding-mismatch: …", so the comparison with the start of the string (indexOf === 0)
+        // NEVER matched. We look for the marker anywhere.
+        const wrErr = String(wr.error || "");
+        if (wrErr.indexOf("binding-mismatch") !== -1 || wrErr.indexOf("binding-read-failed") !== -1) {
+          diagLog("save: ABORT binding-" + (wrErr.indexOf("binding-read-failed") !== -1 ? "read-failed" : "mismatch") + " sid=" + String(sessionID).slice(0, 12) + " " + wrErr.slice(0, 120));
+          state.name = null; state.sessionSelectNeeded = true;
+          state.detachedNotice = wrErr.indexOf("binding-read-failed") !== -1
+            ? "could not read the tab binding in the DB (read error): use attach/switch"
+            : "the tab name diverged from the DB binding: use attach/switch";
+          return false;
+        }
         // E8: persist-failed is NOT "nothing to save". A write refusal gets its own
         // value, otherwise the caller cannot distinguish "buffer empty" from "data not written" and
         // will calmly continue deletion, silently losing the work.
@@ -3667,6 +4196,17 @@ export default (async (ctx: PluginInput) => {
         return "❌ Session '" + target + "' was deleted (tombstone) and cannot be re-attached — resurrection forbidden. Recovery is possible only from a .delete-dump-*.json dump manually.";
       }
     } catch (e) { diagLog("attach: tombstone probe warn " + errMsg(e).slice(0, 60)); }
+    // V2-6: refusal on a case collision (see caseCollisionName). The typeof guard is needed because
+    // test suites cut the command out of the file one by one and the helper is not in their scope.
+    // A collision ONLY with a MEMORY_*.md file does not block: attach does not write files, and the file
+    // stays as is (wx writing is possible only in new) — this is a warning in the reply.
+    let caseWarn = "";
+    {
+      const caseInfo = { dbHit: false };
+      const caseHit = typeof caseCollisionName === "function" ? caseCollisionName(target, null, caseInfo) : null;
+      if (caseHit && caseInfo.dbHit) return "❌ Name '" + target + "' differs from the existing session '" + caseHit + "' only by case: on Windows this is the same MEMORY_*.md file, but in the DB they are different rows. Use the exact name '" + caseHit + "'. Nothing has been changed.";
+      if (caseHit) caseWarn = "\n⚠️ The memory directory has a file with the same name in a different case ('" + caseHit + "'): on Windows this is the same MEMORY_*.md. The runtime does not overwrite or delete it.";
+    }
     try {
       const bySid = db.getRaw<Row>("SELECT session_name FROM bindings WHERE session_id = ?", [sid]);
       if (bySid && String(bySid.session_name) === target) return "✅ Already attached to '" + target + "'.";
@@ -3705,7 +4245,20 @@ export default (async (ctx: PluginInput) => {
       // value carries the KIND: adopt | steal | plain. Written inside the closure on purpose:
       // a provenance row that can outlive its binding -- or vice versa -- is the same
       // desynchronisation E7 was closed for, one table over.
-      db.runRaw("INSERT OR REPLACE INTO _meta (k, v) VALUES (?, ?)", ["ownprov:v1:" + target, (orphanData ? "adopt" : "plain") + "|" + sid]);
+      //
+      // V2-4: `own|<sid>` is not overwritten. This is PROOF OF NAME PROVENANCE, not a description of
+      // the binding: a repeated attach (even of the same tab to its own name) turned own|my sid
+      // into plain|my sid and destroyed the durable proof of ownership. cmdSwitch already keeps
+      // own; now attach is consistent with it. An unreadable label is not overwritten either: unknown
+      // does not mean "absent".
+      let attachKeepOwn = false;
+      try {
+        const prevProv = db.getRaw<Row>("SELECT v FROM _meta WHERE k = ?", ["ownprov:v1:" + target]);
+        attachKeepOwn = String((prevProv as any)?.v || "").split("|")[0] === "own";
+      } catch (e) {
+        attachKeepOwn = true;
+      }
+      if (!attachKeepOwn) db.runRaw("INSERT OR REPLACE INTO _meta (k, v) VALUES (?, ?)", ["ownprov:v1:" + target, (orphanData ? "adopt" : "plain") + "|" + sid]);
     });
     // F14: the refusal names both the reason and the fact. `persist-failed` stays in the text — it is used
     // to judge that the write did not happen; the reason is appended AFTER it and only if
@@ -3734,7 +4287,7 @@ export default (async (ctx: PluginInput) => {
       : "\nBinding created anew: this name previously had neither a session nor messages.";
     return "✅ Attached to '" + target + "'." + how + (attachMdMissing
       ? "\n⚠️ Memory file '" + attachMdPath + "' NOT FOUND. It will not be created automatically — report this to the user; if needed, create it manually (e.g. with the new command under another name)."
-      : "");
+      : "") + caseWarn;
   }
   async function cmdSwitch(sid: string, rawName: string): Promise<string> {
     // H3: name length limit (before sanitize truncation) — an explicit refusal instead of silent cutting.
@@ -3769,6 +4322,15 @@ export default (async (ctx: PluginInput) => {
         return "❌ Session '" + target + "' deleted (tombstone) — resurrection forbidden. Recovery is possible only from a .delete-dump-*.json dump manually.";
       }
     } catch (e) { diagLog("switch: tombstone probe warn " + errMsg(e).slice(0, 60)); }
+    // V2-6: refusal on a case collision (see caseCollisionName; typeof guard for cut-outs).
+    // A collision only with a MEMORY_*.md file does not block the switch: switch does not write files.
+    let caseWarn = "";
+    {
+      const caseInfo = { dbHit: false };
+      const caseHit = typeof caseCollisionName === "function" ? caseCollisionName(target, null, caseInfo) : null;
+      if (caseHit && caseInfo.dbHit) return "❌ Name '" + target + "' differs from the existing session '" + caseHit + "' only by case: on Windows this is the same MEMORY_*.md file, but in the DB they are different rows. Use the exact name '" + caseHit + "'. Nothing has been changed.";
+      if (caseHit) caseWarn = "\n⚠️ The memory directory has a file with the same name in a different case ('" + caseHit + "'): on Windows this is the same MEMORY_*.md. The runtime does not overwrite or delete it.";
+    }
     diagLog("switch: target exists via " + (swProbe || "?") + " target='" + target + "'");
     const st = getOrCreateState(sid);
     // steal: rewrite the binding; remove the victim's binding and reset its selection state.
@@ -3871,14 +4433,28 @@ export default (async (ctx: PluginInput) => {
     return "✅ Switched to '" + target + "'.\n\n**Bootstrap:** name=`" + target + "`, file=`MEMORY_" + target + ".md` (the runtime does not create the file)" +
       (mdPath ? " (" + mdPath + ")" : "") + ", messages=" + count + (brief ? ", brief=" + brief.slice(0, 200) : "") +
       (switchMdMissing ? ".\n⚠️ Memory file '" + mdPath + "' NOT FOUND. It will not be created automatically — report this to the user; if needed, create it manually." : "") +
-      ".\nHow to read the history: SELECT role, text, created_at FROM messages WHERE session_name = '" + target.replace(/'/g, "''") + "' ORDER BY id LIMIT 50.";
+      ".\nHow to read the history: SELECT role, text, created_at FROM messages WHERE session_name = '" + target.replace(/'/g, "''") + "' ORDER BY id LIMIT 50." + caseWarn;
   }
   function cmdDetach(sid: string): string {
     if (!sid) return "❌ Failed to determine the tab.";
     // E0: in read-only — no mutations, no ✅.
     if (db.isReadOnly()) return "❌ read-only: DB busy (foreign lock), detach forbidden.";
     const st = sessionStates.get(sid);
-    const wr = withCommandWrite("detach", () => { db.runRaw("DELETE FROM bindings WHERE session_id = ?", [sid]); });
+    const wr = withCommandWrite("detach", () => {
+      // V2-8: the provenance label is deleted TOGETHER with the binding (in the same transaction). Otherwise
+      // own|<sid> remains after detach and keeps demanding a second factor from other tabs,
+      // even though the binding is gone. A foreign label (another sid) is NOT touched: it is the proof of another
+      // tab, and detach of this tab has no right to revoke it.
+      const row = db.getRaw<Row>("SELECT session_name FROM bindings WHERE session_id = ?", [sid]);
+      db.runRaw("DELETE FROM bindings WHERE session_id = ?", [sid]);
+      if (row && (row as any).session_name) {
+        const provKey = "ownprov:v1:" + String((row as any).session_name);
+        try {
+          const prov = db.getRaw<Row>("SELECT v FROM _meta WHERE k = ?", [provKey]);
+          if (prov && String((prov as any)?.v || "").split("|")[1] === String(sid)) db.runRaw("DELETE FROM _meta WHERE k = ?", [provKey]);
+        } catch (e) { /* no _meta or no row — nothing to delete */ }
+      }
+    });
     // F14: see cmdAttach — the refusal reason is appended after `persist-failed`.
     if (!wr.ok) return "❌ detach error: " + (wr.error || "persist-failed").slice(0, 120) + (typeof db.persistFailHint === "function" && db.persistFailHint() ? " [" + db.persistFailHint().slice(0, 80) + "]" : "");
     if (st) { st.name = null; st.sessionSelectNeeded = true; st.unsavedMessages.splice(0, st.unsavedMessages.length); }
@@ -3903,6 +4479,14 @@ export default (async (ctx: PluginInput) => {
         return "❌ Session '" + target + "' was deleted (tombstone). new cannot take this name — first remove the tombstone with an explicit command, otherwise resurrection becomes possible again.";
       }
     } catch (e) { diagLog("new: tombstone probe warn " + errMsg(e).slice(0, 60)); }
+    // V2-6: refusal ONLY on a collision with an ENTITY in the DB. A collision with an orphaned file
+    // MEMORY_*.md does not block: the template file below is created with the wx flag, and with an existing
+    // file the reply honestly reports that the content was not overwritten.
+    {
+      const caseInfo = { dbHit: false };
+      const caseHit = typeof caseCollisionName === "function" ? caseCollisionName(target, null, caseInfo) : null;
+      if (caseHit && caseInfo.dbHit) return "❌ Name '" + target + "' differs from the existing session '" + caseHit + "' only by case: on Windows this is the same MEMORY_*.md file, but in the DB they are different rows. Use the exact name '" + caseHit + "'. Nothing has been changed.";
+    }
     // C3: new on an occupied name — an explicit refusal (it used to be a silent DELETE WHERE session_name = theft without cleaning up the victim)
     // The alt-name hint accounts for both name occupancy in the DB and an existing same-named file.
     // v9.2: the memory file neither blocks nor cancels the DB write — on `new` the runtime creates
@@ -3952,6 +4536,9 @@ export default (async (ctx: PluginInput) => {
         + ") — nothing created or overwritten. Repeat after the cause is fixed.";
     }
     // E0: mutation ONLY through withWrite. File creation is below, AFTER a successful DB write.
+    // V2-10: a protective write failure does not drown in catch{}: it is accumulated and included in the success text,
+    // otherwise the command reports ✅ while the durable provenance proof was not written.
+    let newOwnProvFailed = false;
     const wrNew = withCommandWrite("new", () => {
       db.ensureSessionRow(sid, target);
       db.runRaw("DELETE FROM bindings WHERE session_id = ?", [sid]);
@@ -3963,7 +4550,7 @@ export default (async (ctx: PluginInput) => {
       // The value format is the same as in attach/switch (`<kind>|<sid>`), so that the delete gate
       // reads one table, and the kind is determined by the first field.
       try { db.runRaw("INSERT OR REPLACE INTO _meta (k, v) VALUES (?, ?)", ["ownprov:v1:" + target, "own|" + sid]); }
-      catch (e) { /* no _meta — then the session simply gets no durable provenance */ }
+      catch (e) { newOwnProvFailed = true; /* no _meta — session without durable provenance */ }
     });
     // F14: see cmdAttach — the refusal reason is appended after `persist-failed`.
     if (!wrNew.ok) return "❌ new error: " + (wrNew.error || "persist-failed").slice(0, 120) + (typeof db.persistFailHint === "function" && db.persistFailHint() ? " [" + db.persistFailHint().slice(0, 80) + "]" : "");
@@ -4008,6 +4595,9 @@ export default (async (ctx: PluginInput) => {
     } catch (e) { diagLog("save: new md-path warn " + errMsg(e).slice(0, 80)); }
     try { toastFn("📝 Session", "Created '" + target + "'", "success"); } catch {}
     return "✅ Session '" + target + "' created in the DB." +
+      (newOwnProvFailed
+        ? "\n⚠️ WARNING: failed to WRITE the provenance label own|" + sid + " (see diag log) — after a restart the tab will not be able to prove authorship of the name, and deletion will require two factors."
+        : "") +
       (mdTemplatePath
         ? (mdCreated
             ? " Template file created: " + mdTemplatePath + " — write into it per §13 MEMORY_RULES."
@@ -4033,13 +4623,28 @@ export default (async (ctx: PluginInput) => {
     const _raw = String(rawText || "");
     const force = /(^|\s)--force(?=\s|$)/.test(_raw);
     // E2: confirmation WITH THE FULL NAME — a separate flag, not a second --force.
-    // The name is taken without quotes: a valid session name contains no spaces, so \S+ is enough.
-    // The regular expressions here deliberately contain no quote character: the function boundary parsing in
-    // the harness is done by a scanner that does not distinguish a quote in a regex literal from
-    // a string quote, and such a quote would throw off its brace counting.
+    // V2-7: a session name MAY contain spaces (sanitizeFilename keeps them, H3 limits
+    // only the length), so `--confirm` takes the WHOLE rest of the line:
+    //   delete <name> --force --confirm <name>
+    // The previous `\S+` parsing took only the first word of the confirmation: for a name with a space
+    // namePart turned into a DOUBLED name, and the confirmation became unexecutable.
+    // Matching quotes around the value are allowed: --confirm="<name>".
     let confirmName = "";
-    try { const cm = /--confirm[=\s]+(\S+)/.exec(_raw); if (cm) confirmName = String(cm[1] || "").trim(); } catch (e) { confirmName = ""; }
-    const namePart = _raw.replace(/(^|\s)--force(?=\s|$)/g, " ").replace(/--confirm[=\s]+(\S+)/g, " ").trim();
+    try {
+      const cm = /--confirm(?:=|\s+)([\s\S]*)$/.exec(_raw);
+      if (cm) {
+        let v = String(cm[1] || "").trim();
+        if (v.length >= 2) {
+          // Codes 34/39 — double/single quote. Quote literals are deliberately not
+          // used here: the brace scanner of the harness (.ps1) does not distinguish a quote in a regex literal
+          // from a string quote, and such a literal would throw off its brace count.
+          const q0 = v.charCodeAt(0), q1 = v.charCodeAt(v.length - 1);
+          if ((q0 === 34 || q0 === 39) && q1 === q0) v = v.slice(1, -1).trim();
+        }
+        confirmName = v;
+      }
+    } catch (e) { confirmName = ""; }
+    const namePart = _raw.replace(/(^|\s)--force(?=\s|$)/g, " ").replace(/(^|\s)--confirm(?:=|\s+)[\s\S]*$/, " ").trim();
     const h3 = validateH3SessionName(namePart);
     if (!h3.ok) {
       if (h3.reason === "h3-name-too-long") return "❌ Name too long (>" + H3_MAX_SESSION_NAME_LEN + " characters). Use a shorter name.";
@@ -4316,6 +4921,14 @@ export default (async (ctx: PluginInput) => {
       if (cols.length === 0) return;
       const placeholders = cols.map(() => "?").join(", ");
       const values = cols.map((c) => { const v = (row as any)[c]; return v === undefined ? null : v; });
+      // V1-6: for messages INSERT OR REPLACE is not suitable. With recursive_triggers=OFF (the SQLite
+      // default) the implicit deletion of the conflicting row does NOT fire the messages_ad DELETE trigger,
+      // while the messages_ai INSERT trigger always fires: a second record with the same rowid
+      // appears in messages_fts. An explicit DELETE first fires messages_ad, then INSERT
+      // returns the row and its FTS record. For the other tables the behaviour is unchanged.
+      if (table === "messages" && row.id !== undefined && row.id !== null) {
+        db.runRaw("DELETE FROM messages WHERE id = ?", [row.id]);
+      }
       db.runRaw("INSERT OR REPLACE INTO " + table + " (" + cols.join(", ") + ") VALUES (" + placeholders + ")", values);
     }
     // Published dumps: only final `.json`. A stage file ends with `.staging`
@@ -4348,6 +4961,10 @@ export default (async (ctx: PluginInput) => {
     dumpObj.session = snapSess;
     dumpObj.bindings = snapBind;
     dumpObj.messages = snapMsg;
+    // V2-9: legacy tables and the provenance label are destroyed by deletion too, and
+    // the dump was the only persistent recovery artifact and did not contain them.
+    dumpObj.legacy = legacyTables;
+    dumpObj.meta = snapProv;
     dumpObj.name = target;
     dumpObj.deleted_at = new Date().toISOString();
     const dumpStamp = String(Date.now());
@@ -4360,8 +4977,17 @@ export default (async (ctx: PluginInput) => {
     let staged = false;
     try {
       fs.writeFileSync(path.join(getDbDir(directory), ".delete-dump-" + target + "-" + dumpStamp + STAGE_SUFFIX), JSON.stringify(dumpObj));
+      // V1-7: fsync of the stage BEFORE the transaction. Without it writeFileSync hands data only to the OS cache,
+      // and on a power loss a zero-length/partial file remains on disk, which the previous
+      // reconcileStagedDumps published under the final name as a complete dump.
+      const _stageFd = fs.openSync(stagePath, "r+");
+      try { fs.fsyncSync(_stageFd); } finally { fs.closeSync(_stageFd); }
       staged = true;
-    } catch (e) { diagLog("delete: stage warn " + errMsg(e).slice(0, 80)); }
+    } catch (e) {
+      diagLog("delete: stage warn " + errMsg(e).slice(0, 80));
+      // An unconfirmed stage is not published: deletion has not started yet, the dump is not needed.
+      try { dropStaleDump(stagePath); } catch (e2) { }
+    }
     if (!staged) {
       return "❌ BLOCKED: the dump was not written to disk (" + target + "), deletion aborted BEFORE mutations — otherwise the deleted session could not be recovered.";
     }
@@ -4371,6 +4997,9 @@ export default (async (ctx: PluginInput) => {
     // whether memory matched disk before the attempt. Exactly this observation allows deriving
     // the flag state after rollback instead of assigning it.
     const dirtyBefore = typeof db.isDirty === "function" ? !!db.isDirty() : true;
+    // V2-10: a failure to remove the provenance label must not drown in catch{}: the deletion will happen,
+    // but the durable label would remain hanging. The flag is carried to the success text.
+    let ownProvDropFailed = false;
     const wr = withCommandWrite("delete", () => {
       const bump = (r: unknown): void => { try { totalChanges += Number(((r as any) || {}).changes || 0); } catch (e) { totalChanges += 0; } };
       // Each DELETE is a separate statement: a wrapper like bump(db.runRaw(...)) breaks the anchor
@@ -4384,14 +5013,17 @@ export default (async (ctx: PluginInput) => {
       // E5: tombstone — ONLY if something was really deleted. It lies in the same transaction,
       // so it cannot appear without a deletion and cannot disappear together with it.
       if (totalChanges > 0) {
+        // V2-10: the tombstone propagates the error (ROLLBACK of the deletion) instead of swallowing it. Otherwise
+        // the deletion would have happened, the name could be resurrected, and the user would be told ✅.
         try { db.runRaw("INSERT OR REPLACE INTO session_tombstone(name, deleted_at) VALUES(?, ?)", [target, Date.now()]); }
-        catch (e) { diagLog("delete: tombstone write warn " + errMsg(e).slice(0, 60)); }
+        catch (e) { diagLog("delete: tombstone write warn " + errMsg(e).slice(0, 60)); throw e; }
         // F10/F11: the origin marker goes away IN THE SAME transaction as the session itself. Leaving
         // it would be the worst of the two options: the name stops existing, while the gate keeps
         // demanding two factors from whoever simply binds this name again, — i.e. the record
         // turns into permanent garbage growing by one row for each deleted session.
         // The order is the reverse of the deletion order: first bindings/messages/session, then the marker.
-        try { db.runRaw("DELETE FROM _meta WHERE k = ?", ["ownprov:v1:" + target]); } catch (e) { }
+        try { db.runRaw("DELETE FROM _meta WHERE k = ?", ["ownprov:v1:" + target]); }
+        catch (e) { ownProvDropFailed = true; }
         for (const lt of legacyTables) {
           try { bump(db.runRaw("DELETE FROM " + lt.table + " WHERE session_name = ?", [target])); }
           catch (e) { diagLog("delete: legacy " + lt.table + " warn " + errMsg(e).slice(0, 50)); }
@@ -4438,8 +5070,38 @@ export default (async (ctx: PluginInput) => {
         try { if (typeof db.markRollbackComplete === "function") db.markRollbackComplete(dirtyBefore); }
         catch (e) { restored = false; restoreErr = errMsg(e).slice(0, 150); }
       }
+      // V1-5: an in-memory rollback does NOT cancel the image with the deletion already lying in the slot (.pending or
+      // .recover.<ts>): the next start with a bad main DB would install it, and the dump stage by
+      // then would be deleted. Therefore a slot created by EXACTLY this failed write
+      // (provenance known from the writeDbImage result) is released BEFORE the stage is deleted.
+      // While the slot is not released, the stage is KEPT: it is the only copy of the deleted data.
+      // The totalChanges > 0 condition cuts off the case where the deletion transaction did not run at all
+      // (refusal BEFORE it): there the slot, if any, belongs to another, earlier write.
+      let slotBlocked = false;
+      let slotKeepWhy = "";
+      if (restored && totalChanges > 0) {
+        let failedSlot = "";
+        let failedSlotSha = "";
+        try { failedSlot = typeof (db as any).persistFailSlot === "function" ? String((db as any).persistFailSlot() || "") : ""; } catch (e) { failedSlot = ""; }
+        try { failedSlotSha = typeof (db as any).persistFailSlotSha === "function" ? String((db as any).persistFailSlotSha() || "") : ""; } catch (e) { failedSlotSha = ""; }
+        if (failedSlot) {
+          // V1-5: the slot is released ONLY if it holds EXACTLY our image: the SHA-256
+          // of the written image is saved together with the address. Otherwise (foreign/modified file)
+          // the slot is NOT deleted, and the dump stage is kept too: deleting a foreign one is irreversible.
+          let slotIsOurs = false;
+          if (failedSlotSha) {
+            try { slotIsOurs = crypto.createHash("sha256").update(fs.readFileSync(failedSlot)).digest("hex") === failedSlotSha; } catch (e) { slotIsOurs = false; }
+          }
+          if (slotIsOurs) dropStaleDump(failedSlot);
+          else slotKeepWhy = failedSlotSha ? "sha-mismatch" : "sha-unknown";
+          slotBlocked = fs.existsSync(failedSlot);
+        }
+      }
       let rolledBack = false;
-      try { dropStaleDump(stagePath); rolledBack = true; } catch (e) { diagLog("delete: stage rollback warn " + errMsg(e).slice(0, 60)); }
+      // V2-10: the dump stage is the ONLY copy of the deleted data, so it can be removed
+      // ONLY when the in-memory rollback actually succeeded (restored). Previously deletion
+      // proceeded even when !restored: memory stayed truncated, and there was nothing left to restore it from.
+      if (restored && !slotBlocked) { try { dropStaleDump(stagePath); rolledBack = true; } catch (e) { diagLog("delete: stage rollback warn " + errMsg(e).slice(0, 60)); } }
       if (!restored) {
         // A separate, distinguishable state: the deletion in memory is NOT cancelled. Leaving it silently
         // armed is not allowed — that is exactly the defect being closed. We report an honest refusal
@@ -4448,7 +5110,7 @@ export default (async (ctx: PluginInput) => {
         return "❌ DELETION DID NOT HAPPEN (DB): " + String(wr.error || "persist-failed").slice(0, 150) +
           ". WARNING: the in-memory rollback of the deletion FAILED (" + restoreErr + ") — the deletion remained armed in memory and may be applied on the next write; the state is recorded in the diag log as delete=STILL-ARMED-IN-MEMORY. Do not continue until the cause is fixed.";
       }
-      diagLog("delete: BLOCKED commit err=" + String(wr.error || "persist-failed").slice(0, 120) + " inMemoryRollback=ok dirtyBefore=" + dirtyBefore + " stageRolledBack=" + rolledBack);
+      diagLog("delete: BLOCKED commit err=" + String(wr.error || "persist-failed").slice(0, 120) + " inMemoryRollback=ok dirtyBefore=" + dirtyBefore + " stageRolledBack=" + rolledBack + (slotBlocked ? " failed-slot-kept" + (slotKeepWhy ? "(" + slotKeepWhy + ")" : "") : ""));
       return "❌ DELETION DID NOT HAPPEN (DB): " + String(wr.error || "persist-failed").slice(0, 150) + ". The deletion is rolled back in memory, the session is in place; the dump stage is rolled back" + (rolledBack ? " (removed)." : " (not removed — see the diag log).") + " Nothing was deleted on disk; repeat after the cause is fixed.";
     }
     // ---- PUBLICATION: renaming the stage to the final name. The transaction already happened, so
@@ -4474,6 +5136,7 @@ export default (async (ctx: PluginInput) => {
     }
     try { toastFn("🗑 Delete", "Deleted '" + target + "' (dump saved, .md untouched)", "warning"); } catch {}
     return "✅ Session '" + target + "' deleted from the DB (dump published" + (published ? "" : " — NOT published, see the diag log") + ", changes=" + totalChanges + (pruned > 0 ? ", old dumps removed=" + pruned : "") + ")." + gitNote +
+      (ownProvDropFailed ? "\n⚠️ WARNING: failed to REMOVE the provenance label ownprov:v1:" + target + " (see diag log) — it remained in _meta and may require a second factor when the name is recreated." : "") +
       " The file MEMORY_" + target + ".md is NOT deleted — the runtime does not touch MEMORY_*.md; delete it manually if needed.";
   }
 
@@ -4487,6 +5150,15 @@ export default (async (ctx: PluginInput) => {
     if (!target) return "❌ Invalid name.";
     if (!sid) return "❌ Failed to determine the tab.";
     if (db.isReadOnly()) return "❌ read-only: DB busy (foreign lock), rename forbidden.";
+    // V2-2: the rename target is checked against the tombstone the same way as attach/switch/new targets. Without this
+    // rename into a deleted name (sessions/bindings/messages empty for it, but the tombstone remained)
+    // passed all three existence checks and moved rows under a name that attach/switch/
+    // new permanently refuse to resurrect — i.e. it bypassed the E4/E5 guard.
+    try {
+      if (typeof db.isSessionTombstoned === "function" && db.isSessionTombstoned(target)) {
+        return "❌ Session '" + target + "' is deleted (tombstone) — resurrection forbidden. Recovery is possible only manually from the .delete-dump-*.json dump.";
+      }
+    } catch (e) { diagLog("rename: tombstone probe warn " + errMsg(e).slice(0, 60)); }
 
     const st = getOrCreateState(sid);
     let oldName = st.name;
@@ -4497,6 +5169,16 @@ export default (async (ctx: PluginInput) => {
       } catch {}
     }
     if (!oldName) return "❌ No active session to rename.";
+    // V2-6: case collision. The current name (oldName) is EXCLUDED: rename Foo → foo must not
+    // see Foo itself. A collision only with a MEMORY_*.md file is a warning, not a refusal:
+    // the runtime does not write or overwrite memory files.
+    let caseWarn = "";
+    {
+      const caseInfo = { dbHit: false };
+      const caseHit = typeof caseCollisionName === "function" ? caseCollisionName(target, oldName, caseInfo) : null;
+      if (caseHit && caseInfo.dbHit) return "❌ Name '" + target + "' differs from the existing session '" + caseHit + "' only by case: on Windows this is the same MEMORY_*.md file, but in the DB they are different rows. Use the exact name '" + caseHit + "'. Nothing has been changed.";
+      if (caseHit) caseWarn = "\n⚠️ The memory directory has a file with the same name in a different case ('" + caseHit + "'): on Windows this is the same MEMORY_*.md. The runtime does not rename memory files.";
+    }
 
     if (oldName !== target) {
       // B (v9.4). BOTH SIDES ARE CHECKED, because rename is not "change the signature" but
@@ -4534,6 +5216,9 @@ export default (async (ctx: PluginInput) => {
     // branch A, the only writer is a human/agent. The runtime does not interfere with its existence
     // and does not make it a condition of success/error.
 
+    // V2-10: a failure to move the provenance label does not drown in catch{}: rename will happen, but the label
+    // will remain under the old name. The flag is carried to the success text.
+    let provMoveFailed = false;
     const wr = withCommandWrite("rename", () => {
       if (oldName !== target) {
         db.runRaw("UPDATE messages SET session_name = ? WHERE session_name = ?", [target, oldName]);
@@ -4553,7 +5238,7 @@ export default (async (ctx: PluginInput) => {
             db.runRaw("INSERT OR REPLACE INTO _meta (k, v) VALUES (?, ?)", ["ownprov:v1:" + target, String(prov.v)]);
             db.runRaw("DELETE FROM _meta WHERE k = ?", ["ownprov:v1:" + oldName]);
           }
-        } catch (e) { /* no _meta (and then rename would not have renamed the rows anyway) */ }
+        } catch (e) { provMoveFailed = true; /* no _meta (and then rename would not have renamed rows anyway) */ }
       } else {
         db.ensureSessionRow(sid, target);
         db.runRaw("UPDATE sessions SET updated_at = datetime('now','localtime') WHERE name = ?", [target]);
@@ -4578,7 +5263,10 @@ export default (async (ctx: PluginInput) => {
     }
     if (oldName === target) return "✅ Session '" + target + "' already has this name (only updated_at refreshed). The runtime does not create the file MEMORY_" + target + ".md.";
     const head = "✅ Session renamed in the DB: '" + oldName + "' → '" + target + "'.";
-    return head + "\n\n⚠️ WARNING: the file 'MEMORY_" + oldName + ".md' was NOT renamed — the runtime never modifies, renames or creates MEMORY_*.md files. Rename it manually to 'MEMORY_" + target + ".md'." +
+    const provWarn = provMoveFailed
+      ? "\n⚠️ WARNING: failed to MOVE the provenance label (see diag log) — it remained under the name '" + oldName + "', and the deletion gate may behave inconsistently."
+      : "";
+    return head + provWarn + caseWarn + "\n\n⚠️ WARNING: the file 'MEMORY_" + oldName + ".md' was NOT renamed — the runtime never modifies, renames or creates MEMORY_*.md files. Rename it manually to 'MEMORY_" + target + ".md'." +
       "\nResponsibility for orphaned/renamed MEMORY_*.md files lies with the initiator of the rename command.";
   }
 
@@ -4614,29 +5302,20 @@ export default (async (ctx: PluginInput) => {
     if (!h3.ok) {
       diagLog("sql: REJECT h3 " + (h3.reason || ""));
       if (h3.reason === "h3-deep-offset") return sqlDenied("❌ OFFSET too deep (>" + H3_OFFSET_CAP + "). Narrow the query (paginate by a window over id/created_at).");
-      if (h3.reason === "h3-recursive-CTE") return sqlDenied("❌ Recursive CTE (WITH RECURSIVE) rejected (H3 heavy guard).");
+      if (h3.reason === "h3-recursive-CTE") return sqlDenied("❌ Recursive CTE (WITH RECURSIVE or a self-referencing CTE) rejected (H3 heavy protection).");
+      if (h3.reason === "h3-alloc-heavy") return sqlDenied("❌ The query allocates too much memory (zeroblob/randomblob/printf with a large argument) — rejected (H3 heavy protection). Reduce the size.");
+      if (h3.reason === "h3-multisource-orderby") return sqlDenied("❌ ORDER BY over multiple messages sources without a safe LIMIT rejected (H3 heavy protection): sorting materialises the whole product of tables. Add LIMIT and sort by id/rowid, or narrow the sources.");
       if (h3.reason === "h3-aggregate-no-limit") return sqlDenied("❌ Aggregate over a large table without LIMIT rejected (H3 heavy guard): add LIMIT " + H3_ROW_CAP + " or a session_name = :current filter.");
       return sqlDenied("❌ Query rejected (H3 execution-safety).");
     }
     const { wrapped, cap } = applyAutoLimit(attributed);
     // E2-fix: parameters are searched in the shadow copy (outside '...'/"..."/`...` and comments),
     // otherwise the literal text=':foo' would be falsely rejected as an "unknown parameter".
-    // G4(c): the allowlist extended to sql.js placeholders ?/$/@. Before: only
-    // :xxx was detected, so WHERE session_name=? / @t / $t / ?NNN passed the guard and went into
-    // allRaw(sql,[]) with empty binds → silent NULL (0 rows) or throw.
-    // After: only :current/:name allowed; ?/@$ — explicit REJECT before execution.
+    // G4(c)+V3-9: EXACTLY :current/:name are allowed; ?/$/@ (including numeric @1/:1)
+    // are rejected BEFORE execution by the single sqlUnsupportedParam check.
     const _sh = shadowSql(wrapped);
-    const otherParams = Array.from(_sh.matchAll(/:([A-Za-z_]\w*)/g)).map(m => ":" + m[1]);
-    for (const p of otherParams) {
-      if (p !== ":current" && p !== ":name") return sqlDenied("❌ Only the named parameters :current / :name.");
-    }
-    if (_sh.includes("?")) return sqlDenied("❌ Only the named parameters :current / :name (positional ? forbidden).");
-    {
-      const mAt = _sh.match(/@([A-Za-z_]\w*)/);
-      if (mAt) return sqlDenied("❌ Only the named parameters :current / :name (@" + mAt[1] + " forbidden).");
-      const mDol = _sh.match(/\$([A-Za-z_]\w*|\d+)/);
-      if (mDol) return sqlDenied("❌ Only the named parameters :current / :name ($" + mDol[1] + " forbidden).");
-    }
+    const paramReject = sqlUnsupportedParam(_sh);
+    if (paramReject) return sqlDenied(paramReject);
     // H1: hasFtsScope removed — FTS search over all sessions is legitimate, there is no separate check.
     // H3: the allow_cross_session flag is removed together with the function (there are no bypass flags).
     // D1: substitution BEFORE the first execution (single path), :current and :name supported.
@@ -4649,10 +5328,12 @@ export default (async (ctx: PluginInput) => {
     try {
       rows = db.allRaw<Row>(finalSql, []);
     } catch (e) {
-      // L2: bare FTS with an explicit session_name/id (manual, bypassing autoAdd) fails with
-      // "no such column" — we return a clear message instead of raw SQL noise.
+      // L2/V3-8: a bare FTS with an explicit session_name/id (manually, bypassing autoAdd) fails
+      // with "no such column" — we return a clear message instead of raw SQL noise. The FTS diagnosis
+      // is honest only if the OUTER FROM really starts with messages_fts.
       const em = errMsg(e);
-      if (/\bno such column\b/i.test(em) && /\bmessages_fts\b/.test(shadowSql(attributed).toLowerCase())) {
+      const ofp = h2OuterFromPart(attributed);
+      if (/\bno such column\b/i.test(em) && ofp !== null && /^\s*messages_fts\b/.test(ofp) && !/\bmessages\b/.test(ofp)) {
         diagLog("sql: L2 bare-FTS no-such-column " + em.slice(0, 120));
         return "❌ FTS query on messages_fts without JOIN messages: the session_name/id columns exist only in messages. Use JOIN — e.g.: SELECT m.session_name, f.text FROM messages_fts f JOIN messages m ON m.id=f.rowid WHERE messages_fts MATCH '...' LIMIT 5. Details: " + em.slice(0, 120);
       }
@@ -4853,7 +5534,7 @@ export default (async (ctx: PluginInput) => {
         // it is exactly this tab the agent will ask "state" to understand where to write at all, and silence here
         // is more dangerous than quiet: the agent will decide the DB is in place and start working.
         const memOnly = db.isMemoryOnly() ? db.memoryOnlyNote() + "\n" : "";
-        if (!st.name) return memOnly + "Tab not attached. Use attach / new / switch.";
+        if (!st.name) return memOnly + (st.detachedNotice ? "⚠️ " + st.detachedNotice + "\n" : "") + "Tab is not bound. Use attach / new / switch.";
         let mc = 0;
         try { mc = Number((db.getRaw<Row>("SELECT COUNT(*) c FROM messages WHERE session_name = ?", [st.name]) as any)?.c ?? 0); } catch (e) { diagLog("state: messages COUNT failed " + errMsg(e).slice(0, 80)); }
         return memOnly + "Session: " + st.name + "\nMessages: " + mc + "\nVersion: " + CONFIG.VERSION +
@@ -4861,7 +5542,31 @@ export default (async (ctx: PluginInput) => {
           " | sql_denied=" + CONFIG.sql_denied + " | save=" + CONFIG.save;
       }
       if (cmd === "sql") return cmdSql(sid, text);
-      if (cmd === "attach") return cmdAttach(sid, text);
+      // V2-3: attach changes st.name, so the unsaved tail of the old session must go
+      // under the OLD name BEFORE the change — otherwise the next autosave attributes the tab history
+      // to the new name. This is the same pre-flush as in switch/detach/new/rename, but the outcome here is
+      // NO LONGER IGNORED: a persist-failed refusal aborts attach (otherwise the name change
+      // would go through and the tail would be silently lost), other failures are visible as a warning.
+      if (cmd === "attach") {
+        if (st.name) {
+          // M3: cmdAttach below changes st.name, so the warning text must remember
+          // the OLD name: otherwise the user would read "saving the tail of session 'new name'",
+          // although the tail of the old one was not saved.
+          const prevName = st.name;
+          const pf = await saveCurrentSession(sid, st, true);
+          if (pf === SAVE_OUTCOME.blockedPersistFailed) {
+            return "❌ BLOCKED: saving '" + prevName + "' failed (persist-failed) — attach aborted before the binding change. Data remained in the session, nothing lost and nothing changed.";
+          }
+          const attached = cmdAttach(sid, text);
+          const dirtyAfter = typeof db.isDirty === "function" ? db.isDirty() : true;
+          // M3: "attach done" cannot be claimed when cmdAttach refused (❌).
+          const attachOk = !String(attached).startsWith("❌");
+          return pf === false && dirtyAfter
+            ? attached + "\n⚠️ WARNING: pre-save of the session tail '" + prevName + "' is not confirmed (see diag log) — " + (attachOk ? "attach was done, but part of the history might not have reached the disk." : "attach was NOT done (see the reply above), the binding is unchanged; part of the history might not have reached the disk.")
+            : attached;
+        }
+        return cmdAttach(sid, text);
+      }
       if (cmd === "switch") { if (st.name) await saveCurrentSession(sid, st, true); return await cmdSwitch(sid, text); }
       if (cmd === "detach") { if (st.name) await saveCurrentSession(sid, st, true); return cmdDetach(sid); }
       if (cmd === "new") { if (st.name) await saveCurrentSession(sid, st, true); return cmdNew(sid, text); }
@@ -4883,6 +5588,15 @@ export default (async (ctx: PluginInput) => {
           const rows = db.allRaw<Row>("SELECT session_id, session_name FROM bindings WHERE session_name NOT IN (SELECT name FROM sessions) AND session_name NOT IN (SELECT session_name FROM messages)");
           orphanRows = rows.map((r) => ({ sid: String((r as any).session_id ?? ""), name: String((r as any).session_name ?? "") })).filter((r) => r.sid && r.name);
           db.runRaw("DELETE FROM bindings WHERE session_name NOT IN (SELECT name FROM sessions) AND session_name NOT IN (SELECT session_name FROM messages)");
+          // V2-8: dangling provenance labels of orphaned bindings are deleted in the same
+          // transaction. A label of another sid is not touched (see cmdDetach).
+          for (const o of orphanRows) {
+            try {
+              const provKey = "ownprov:v1:" + o.name;
+              const prov = db.getRaw<Row>("SELECT v FROM _meta WHERE k = ?", [provKey]);
+              if (prov && String((prov as any)?.v || "").split("|")[1] === o.sid) db.runRaw("DELETE FROM _meta WHERE k = ?", [provKey]);
+            } catch (e) { }
+          }
         });
         if (!wr.ok) return "❌ cleanup error: " + (wr.error || "persist-failed").slice(0, 120);
         for (const o of orphanRows) {
@@ -4942,7 +5656,16 @@ export default (async (ctx: PluginInput) => {
         );
         if (!explicitSid) return;
         const sid = explicitSid;
-        const parentID = (ev as any)?.parentID || (ev as any)?.properties?.parentID || (ev as any)?.properties?.parentId || null;
+        // V2-5: parentID lives in the Session object, i.e. in properties.info (like id above).
+        // The previous paths (ev.parentID / properties.parentID / parentId) do not exist on a real
+        // event, so the child-session filter was dead and a subagent received
+        // sessionSelectNeeded/[SESSION-START]. The old variants are kept last as a fallback.
+        const parentID = (ev as any)?.parentID
+          || (ev as any)?.properties?.info?.parentID
+          || (ev as any)?.event?.properties?.info?.parentID
+          || (ev as any)?.properties?.parentID
+          || (ev as any)?.properties?.parentId
+          || null;
         if (parentID) return;
         const st = getOrCreateState(sid);
         try {
@@ -5287,7 +6010,7 @@ export default (async (ctx: PluginInput) => {
     "experimental.chat.messages.transform": messagesTransformHandler,
     tool: {
       "memories": {
-        description: "Session memory v2.0.0 (bindings + append-only + SELECT-only sql, exclusive MEMORY_*.md template create on new).",
+        description: "Session memory v9.6 (bindings + append-only + SELECT-only sql, exclusive MEMORY_*.md template create on new).",
         args: {
           command: { description: "state/sql/attach/switch/detach/new/delete/rename/cleanup" },
           text: { description: "Payload" },
