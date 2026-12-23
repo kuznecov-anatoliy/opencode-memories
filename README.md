@@ -172,7 +172,7 @@ To enable writes, set `ALLOW_ANY_SQL = true` in the source and restart — there
 **Two `config.json` keys, and what they actually do:**
 
 - **`enableLogs`** (default `false`) — mirrors the diagnostic line to the console in addition to the log file. It only has an effect while `ALLOW_DIAG_FILE` is `true`.
-- **`verbose`** — parsed and stored, but the function it feeds (`diagVerboseLog`) is defined and never called, so the key is inert.
+- **`verbose`** — accepted in `config.json` for backward compatibility but ignored: the runtime no longer reads it (the `diagVerboseLog` helper was removed).
 
 ---
 
